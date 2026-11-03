@@ -2,7 +2,7 @@
 
 **Course:** Distributed Systems (Autumn 2026)  
 **Document Type:** Deliverable 1 — Design Plan (Deadline: 14th November 2026)  
-**Project Completion Target:** 12th December 2026  s
+**Project Completion Target:** 12th December 2026  
 ---
 
 ## Executive Summary
