@@ -37,9 +37,9 @@ The table below maps the strict requirements from the course specification (`DSP
 
 | Rubric ID | Course Requirement | Design Implementation in DEDS |
 | :--- | :--- | :--- |
-| **R01** | $\ge 3$ nodes on separate VMs with distinct IPs | Deployed on 3 separate virtual machines (`svm-11.cs.helsinki.fi`, `svm-11-2`, `svm-11-3` or dedicated cloud VMs), each with its own IP and peer configuration. |
+| **R01** | At least 3 nodes on separate VMs with distinct IPs | Deployed on 3 separate virtual machines (`svm-11.cs.helsinki.fi`, `svm-11-2`, `svm-11-3` or dedicated cloud VMs), each with its own IP and peer configuration. |
 | **R02** | Replicated global state | Emergency incidents, rescue units, and assignments replicated across all nodes using an identical log sequence. |
-| **R03** | Custom consensus (No 3rd-party library) | Built-from-scratch Raft engine: leader election, randomized election timers ($150-300\text{ ms}$), periodic heartbeats ($50\text{ ms}$), term handling, voting safety. |
+| **R03** | Custom consensus (No 3rd-party library) | Built-from-scratch Raft engine: leader election, randomized election timers (150–300 ms), periodic heartbeats (50 ms), term handling, voting safety. |
 | **R04** | Log replication & safe commitment | Log entries replicated to majority quorum (2 of 3) before committing; strict adherence to Raft's current-term commit rule. |
 | **R05** | Atomic assignment without double booking | Evaluated deterministically inside `apply()` in the state machine on all nodes. If two concurrent requests target the same unit, exactly one succeeds; the second is rejected. |
 | **R06** | Retry-safe idempotent operations | Client requests contain unique UUIDs (`request_id`). State machine caches execution results to prevent duplicate dispatches on network retries. |
@@ -193,9 +193,9 @@ Each dispatch node process is structured into four decoupled layers:
    * Increments `currentTerm`, votes for itself, persists updated term/vote to disk, and resets election timer.
    * Broadcasts `RequestVote` RPCs to all peers concurrently.
    * Transitions to **Leader** if votes are received from a majority (at least 2 out of 3 nodes).
-   * Steps down to **Follower** if an `AppendEntries` from a leader with $\text{term} \ge \text{currentTerm}$ is received.
+   * Steps down to **Follower** if an `AppendEntries` from a leader with `term >= currentTerm` is received.
 3. **Leader:**
-   * Periodically broadcasts heartbeat `AppendEntries` (every $50\text{ ms}$) to prevent follower election timeouts.
+   * Periodically broadcasts heartbeat `AppendEntries` (every 50 ms) to prevent follower election timeouts.
    * Accepts client commands, appends entries to its local uncommitted log, and replicates entries to peers.
    * Once a majority of followers acknowledge replication of an entry from the current term, advances `commitIndex` and applies the entry to its state machine.
    * Steps down to **Follower** immediately if an RPC response discloses a higher term.
@@ -229,7 +229,7 @@ All communication between nodes and between clients and nodes uses message-based
 }
 ```
 * **Safety Rules Enforced:**
-  1. Return `vote_granted = false` if $\text{term} < \text{currentTerm}$.
+  1. Return `vote_granted = false` if `term < currentTerm`.
   2. If `votedFor` is null or equal to `candidate_id`, and candidate’s log is at least as up-to-date as receiver’s log (evaluated by comparing `(last_log_term, last_log_index)`), grant vote.
 
 ### 5.2 Consensus RPC 2: `AppendEntries` (Replication & Heartbeats)
@@ -269,11 +269,11 @@ All communication between nodes and between clients and nodes uses message-based
 }
 ```
 * **Safety Rules Enforced:**
-  1. Reply `success = false` if $\text{term} < \text{currentTerm}$.
+  1. Reply `success = false` if `term < currentTerm`.
   2. Reply `success = false` if log doesn't contain an entry at `prev_log_index` matching `prev_log_term`.
   3. If an existing entry conflicts with a new one (same index but different terms), delete the existing entry and all that follow it.
   4. Append any new entries not already in the log.
-  5. If $\text{leader\_commit} > \text{commitIndex}$, set $\text{commitIndex} = \min(\text{leader\_commit}, \text{index of last new entry})$.
+  5. If `leader_commit > commitIndex`, set `commitIndex = min(leader_commit, index of last new entry)`.
 
 ### 5.3 Client Interaction Protocol
 
@@ -328,7 +328,7 @@ In Distributed Systems (Lecture 3), Lamport timestamps and logical clocks establ
 ### 6.2 Consistency Model: Strict Linearizability for Writes
 * **Write Path:** Only the elected leader accepts mutation proposals. A proposal is not acknowledged to the client until:
   1. The entry is logged locally to durable storage.
-  2. The entry is successfully replicated to at least $\lfloor N/2 \rfloor + 1 = 2$ nodes.
+  2. The entry is successfully replicated to at least a majority of nodes: `floor(N/2) + 1 = 2` nodes.
   3. The leader advances its `commitIndex` and applies the entry to the state machine.
 * **Read Path Options & Documented Trade-off:**
   * **Option A: Linearizable Reads (Leader Read-Index Barrier):** To prevent returning stale data during a network partition where an isolated former leader hasn't yet discovered it was deposed, the leader confirms its leadership by exchanging a round of heartbeat acknowledgements with a majority before returning query results.
@@ -381,8 +381,8 @@ In real-world emergency dispatch, sending the same emergency vehicle to two dist
          return Result.success("Unit assigned successfully")
      ```
   3. If Request 1 and Request 2 race for Ambulance 01:
-     * Request 1 commits at Index 15 $\rightarrow$ Unit becomes `BUSY`.
-     * Request 2 commits at Index 16 $\rightarrow$ Invariant check fails; operation produces a deterministic rejection result.
+     * Request 1 commits at Index 15 -> Unit becomes `BUSY`.
+     * Request 2 commits at Index 16 -> Invariant check fails; operation produces a deterministic rejection result.
      * All three nodes reach the exact same state machine contents.
 
 ---
@@ -417,7 +417,7 @@ In compliance with the **"Think Big"** criterion (graded heavily in Deliverable 
 
 ### 9.1 The Limitations of Single-Group Raft
 * Adding more nodes to a single Raft cluster (e.g., expanding from 3 to 15 nodes) **does not increase write throughput**.
-* In fact, write throughput decreases because the leader must broadcast RPCs to more nodes, and quorum size increases ($\lfloor 15/2 \rfloor + 1 = 8$), requiring more WAN round trips.
+* In fact, write throughput decreases because the leader must broadcast RPCs to more nodes, and quorum size increases (`floor(15/2) + 1 = 8`), requiring more WAN round trips.
 * Therefore, scaling write throughput requires **data sharding (Multi-Raft)**.
 
 ### 9.2 Regional Partitioning & Cross-Region 2PC
@@ -455,7 +455,7 @@ sequenceDiagram
 ```
 
 ### 9.3 Bottlenecks and Trade-offs
-1. **WAN Latency:** Raft heartbeats across continents require higher election timeouts (e.g., $1000-2000\text{ ms}$ vs $150-300\text{ ms}$ locally) to avoid spurious elections caused by network jitter.
+1. **WAN Latency:** Raft heartbeats across continents require higher election timeouts (e.g., 1000–2000 ms vs 150–300 ms locally) to avoid spurious elections caused by network jitter.
 2. **Coordinator Failures in 2PC:** If the 2PC coordinator fails during Phase 2, resources remain locked. In our design, we recommend implementing the coordinator as a replicated service or using **Sagas with compensating transactions** (e.g., lease-based reservations with automatic timeout expiration).
 
 ---
@@ -541,7 +541,7 @@ The development plan is partitioned into **4 tightly integrated modules**:
   * `rpc/protocol.py`: Length-prefixed framing, serialization, RPC definitions.
   * `rpc/server.py` & `rpc/client.py`: Async TCP communication loop with timeout and connection pooling.
   * `raft/storage.py`: Crash-proof `state.json` and append-only `log.jsonl`.
-  * `raft/node.py`: State transitions, randomized election timer ($150-300\text{ ms}$), heartbeat timer ($50\text{ ms}$).
+  * `raft/node.py`: State transitions, randomized election timer (150–300 ms), heartbeat timer (50 ms).
   * `raft/election.py` & `raft/replication.py`: `RequestVote` and `AppendEntries` handlers and commitment logic.
 * **Module Inputs:**
   * **Static Configuration:** `cluster_config.json` containing node IDs, VM IP addresses, TCP peer ports, and timer bounds.
@@ -666,7 +666,7 @@ The demonstration is carefully choreographed to prove every graded requirement i
 
 [02:45 - 03:45] LEADER CRASH & AUTOMATIC FAILOVER
                 - Abruptly kill the Leader (Node 1) via SIGKILL.
-                - Watch Follower election timers expire ($~200ms$).
+                - Watch Follower election timers expire (~200 ms).
                 - Node 2 is elected as new Leader with Term incremented.
                 - Verify all committed incident and assignment data remains completely intact.
 
