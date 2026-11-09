@@ -121,7 +121,7 @@ Plan to finish by 9 December so the last day is a buffer.
 
 The course description lists 15 November as the design plan deadline. Check Moodle to confirm the date, because it falls on a Sunday this year and may be an old date. If it applies, the design plan must be done in the first week.
 
-### Suggested split for three people
+### Suggested split
 
 | Person | Modules |
 | --- | --- |
