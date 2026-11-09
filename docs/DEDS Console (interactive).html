@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>DEDS Console</title>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#0B1120;--card:#1E293B;--bd:#334155;--tx:#E2E8F0;--mu:#94A3B8;--ac:#3B82F6;--g:#4ADE80;--rd:#F87171;--y:#FACC15;--pu:#A78BFA;--cy:#22D3EE;color-scheme:dark;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font:13px Inter,system-ui,sans-serif}
+.c{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:12px;min-width:0}
+h2{font-size:11px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:var(--mu);margin:0 0 8px}
+header{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:10px}
+header .ttl{font-weight:700;font-size:15px;margin-right:auto}header .ttl b{color:var(--ac)}header .ttl small{color:var(--mu);font-weight:400;margin-left:8px}
+main{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);gap:10px;margin:0 10px 10px}
+@media(max-width:1000px){main{grid-template-columns:1fr}}
+select,input,button{font:inherit;color:var(--tx)}
+select,input{width:100%;background:var(--bg);border:1px solid var(--bd);border-radius:6px;padding:8px;margin-bottom:6px}
+button{cursor:pointer;min-height:44px;border-radius:8px;border:1px solid var(--bd);background:var(--bg);padding:8px 10px}
+button:hover{border-color:var(--ac)}
+.pill{display:inline-block;font-size:11px;font-weight:600;padding:4px 10px;border-radius:999px;background:#475569}
+.sc{display:block;width:100%;text-align:left;margin-bottom:6px}.sc b{color:#60A5FA;margin-right:4px}
+.go{background:var(--ac);border-color:var(--ac);width:100%;font-weight:600;color:#fff}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:14px}@media(max-width:600px){.two{grid-template-columns:1fr}}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px}
+.n{border:1px solid var(--bd);border-radius:10px;padding:10px;background:var(--bg)}
+.n .nh{font-weight:600}.n small{color:var(--mu);font-weight:400}
+.k{display:flex;justify-content:space-between;margin:4px 0;color:#CBD5E1}
+.wal{min-height:50px}
+.w{display:inline-block;font:11px ui-monospace,monospace;border:1px solid #64748B;border-radius:5px;padding:2px 6px;margin:0 4px 4px 0}
+.w.u{border-style:dashed;color:var(--mu)}
+.x{width:100%;margin-top:8px;color:var(--rd);border-color:var(--rd);background:transparent;font-weight:600}
+.tw{overflow-x:auto}.tb{min-width:560px}
+.r{display:grid;grid-template-columns:84px 64px 80px 100px 1fr 70px;align-items:center;gap:4px;padding:2px 6px;min-height:30px;border-top:1px solid var(--bd);font-size:12px}
+.r button{min-height:30px;padding:2px 6px;font-size:11px;color:#60A5FA}
+.log{background:#050A15;border-radius:8px;padding:10px;font:11px/1.6 ui-monospace,monospace;color:#CBD5E1;height:210px;overflow:hidden;margin-top:10px}
+#toasts{position:fixed;top:calc(env(safe-area-inset-top,0px) + 10px);right:10px;display:flex;flex-direction:column;gap:6px;z-index:9;width:min(380px,calc(100vw - 20px))}
+.z{padding:10px 12px;border-radius:8px;font-weight:500;box-shadow:0 4px 14px #0008}
+.z.g{background:#14532D;color:#BBF7D0}.z.r{background:#7F1D1D;color:#FECACA}.z.y{background:#713F12;color:#FEF08A}
+.hint{color:var(--mu);font-size:12px;margin:6px 0 0}
+</style>
+</head>
+<body>
+<!-- All Raft logic lives in the "Sim" section at the bottom. To use a real backend, replace submit/crash/restart/cut
+     and the per-node state read in ui() with fetch() calls to each node's HTTP API. -->
+<header>
+ <div class="ttl"><b>DEDS</b> Console<small>Raft consensus replicated state machine</small></div>
+ <label for="target" style="color:var(--mu)">Target node</label>
+ <select id="target" style="width:230px;margin:0"><option value="0">Helsinki (10.0.0.13)</option><option value="1">Tampere (10.0.0.11)</option><option value="2">Turku (10.0.0.12)</option></select>
+ <span class="pill" id="hTerm"></span><span class="pill" id="hQ"></span><span class="pill" id="hH"></span>
+ <button id="dly">Simulate delay: 1x</button><button id="rst">Reset cluster</button>
+</header>
+<main>
+ <section class="c"><h2>Zone A · Cluster topology <span style="float:right;text-transform:none;letter-spacing:0;font-weight:400">Click a link to cut or heal it</span></h2>
+  <svg id="svg" viewBox="0 0 756 330" style="width:100%;height:auto;display:block" role="img" aria-label="Three-node cluster topology"></svg></section>
+ <section class="c"><div class="two">
+  <div><h2>Demo scenarios</h2>
+   <button class="sc" data-s="A"><b>A</b> Race condition: concurrent AMB conflict</button>
+   <button class="sc" data-s="B"><b>B</b> Crash leader: election and new term</button>
+   <button class="sc" data-s="C"><b>C</b> Restart crashed nodes: log catch-up</button>
+   <button class="sc" data-s="D"><b>D</b> Partition leader: minority cannot commit</button>
+   <button class="sc" data-s="E"><b>E</b> Heal all links</button></div>
+  <div><h2>Dispatcher console</h2>
+   <select id="reg" aria-label="Region"><option value="0">Helsinki</option><option value="1">Tampere</option><option value="2">Turku</option></select>
+   <select id="amb" aria-label="Ambulance"></select>
+   <select id="ity" aria-label="Incident type"><option>Cardiac Arrest</option><option>Traffic Collision</option><option>Apartment Fire</option></select>
+   <input id="loc" aria-label="Location" value="Kallio, Helsinki">
+   <button class="go" id="send">Send Dispatch Request</button></div></div>
+  <p class="hint">Try: wait for a leader, press A, then B, then C. Switch the target node to send writes to a follower.</p></section>
+ <section class="c"><h2>Zone C · Node internals</h2><div class="cards" id="cards"></div></section>
+ <section class="c"><h2 id="ft">Zone D · Replicated fleet state</h2><div class="tw"><div class="tb" id="fleet"></div></div>
+  <div class="log" id="log" aria-live="off"></div></section>
+</main>
+<div id="toasts" aria-live="polite"></div>
+<script>
+/* ===== Sim: in-browser Raft cluster (3 nodes). Time advances 50 ms per tick. ===== */
+const $=id=>document.getElementById(id),N=['Helsinki','Tampere','Turku'],IP=['10.0.0.13','10.0.0.11','10.0.0.12'];
+const P=[{x:586,y:250},{x:378,y:70},{x:170,y:250}],COL={AE:'#3B82F6',AER:'#4ADE80',RV:'#A78BFA',RVR:'#A78BFA'};
+const U=[];['HEL','TAM','TUR'].forEach((p,i)=>[1,2,3].forEach(k=>U.push({id:p+'-AMB-'+k,reg:i,ty:k==3?'III · ALS':'II · BLS'})));
+const LOCS=['Kallio, Helsinki','Hervanta, Tampere','Kupittaa, Turku'];
+let now,dly=1,msgs,cut,logv,nodes,pend,incN,lc=-1;
+const key=(a,b)=>a<b?a+'-'+b:b+'-'+a,rnd=(a,b)=>a+Math.random()*(b-a),maj=2;
+const fresh=()=>{const f={};U.forEach(u=>f[u.id]={st:'AVAILABLE',inc:null});return f};
+const rd=n=>n.dl=now+rnd(2000,3500);
+function init(){now=0;msgs=[];cut=new Set();logv=[];pend=[];incN=0;lc=-1;
+ nodes=[0,1,2].map(i=>({i,alive:true,role:'follower',term:0,vote:null,log:[],commit:0,applied:0,fleet:fresh(),dl:0,hb:0,next:[],match:[],votes:0,leader:null}));
+ nodes.forEach(rd);nodes[0].dl=700;ev(0,'Cluster started, waiting for first election')}
+function ev(i,t,c){logv.push({t:(now/1000).toFixed(1),n:i==null?'':N[i],txt:t,c:c||''});if(logv.length>80)logv.shift();lc=-1}
+function send(f,t,type,b){if(cut.has(key(f,t)))return;msgs.push({from:f,to:t,type,b,s:now,at:now+(220+rnd(0,60))*dly})}
+const peers=n=>[0,1,2].filter(p=>p!==n.i);
+function sendAE(n,p){const ni=n.next[p],pi=ni-1;send(n.i,p,'AE',{term:n.term,pi,pt:pi?n.log[pi-1].term:0,es:n.log.slice(pi),lc:n.commit})}
+function elect(n){n.role='candidate';n.term++;n.vote=n.i;n.votes=1;rd(n);ev(n.i,'Election timeout, became candidate for term '+n.term,'p');
+ const l=n.log.length;peers(n).forEach(p=>send(n.i,p,'RV',{term:n.term,c:n.i,lli:l,llt:l?n.log[l-1].term:0}))}
+function lead(n){n.role='leader';n.leader=n.i;n.next=[1,1,1].map(()=>n.log.length+1);n.match=[0,0,0];n.hb=0;
+ n.log.push({term:n.term,cmd:{t:'NOOP'}});ev(n.i,'Won election with 2/3 votes. LEADER for term '+n.term,'b')}
+function apply(n){while(n.applied<n.commit){const idx=++n.applied,e=n.log[idx-1],c=e.cmd;let r={ok:true};
+ if(c.t==='ASSIGN'){const f=n.fleet[c.u];if(f.st==='BUSY')r={ok:false,msg:c.u+' already assigned ('+f.inc.id+')'};else{f.st='BUSY';f.inc={id:c.inc,ty:c.ty,loc:c.loc}}}
+ else if(c.t==='RELEASE'){n.fleet[c.u]={st:'AVAILABLE',inc:null}}
+ if(n.role==='leader'&&c.t!=='NOOP'){ev(n.i,r.ok?'StateMachine: apply #'+idx+' OK ('+c.t+' '+c.u+')':'StateMachine: apply #'+idx+' failed, '+r.msg,r.ok?'':'r');
+  const k=pend.findIndex(p=>p.node===n.i&&p.idx===idx&&p.term===e.term);
+  if(k>=0){pend.splice(k,1);r.ok?toast('g','✔ '+(c.inc||'Release')+' committed at log index #'+idx+'. '+c.u+(c.t==='ASSIGN'?' assigned.':' released.')):toast('r','✖ Request rejected: '+r.msg+'. Applied at log index #'+idx+', mutual exclusion preserved.')}}}}
+function handle(n,m){const b=m.b;
+ if(m.type==='RV'){if(b.term>n.term){n.term=b.term;n.vote=null;n.role='follower'}
+  const l=n.log.length,lt=l?n.log[l-1].term:0,up=b.llt>lt||(b.llt===lt&&b.lli>=l),g=b.term===n.term&&(n.vote==null||n.vote===b.c)&&up;
+  if(g){n.vote=b.c;rd(n);ev(n.i,'Voted for '+N[b.c]+' in term '+b.term,'p')}send(n.i,m.from,'RVR',{term:n.term,g})}
+ else if(m.type==='RVR'){if(b.term>n.term){n.term=b.term;n.vote=null;n.role='follower'}else if(n.role==='candidate'&&b.term===n.term&&b.g&&++n.votes>=maj)lead(n)}
+ else if(m.type==='AE'){if(b.term<n.term){send(n.i,m.from,'AER',{term:n.term,ok:false,from:n.i});return}
+  if(b.term>n.term){n.term=b.term;n.vote=null}if(n.role==='leader')ev(n.i,'Saw higher term '+b.term+', stepping down','y');
+  n.role='follower';n.leader=m.from;rd(n);
+  if(b.pi>0&&(b.pi>n.log.length||n.log[b.pi-1].term!==b.pt)){send(n.i,m.from,'AER',{term:n.term,ok:false,from:n.i});return}
+  let k=b.pi,add=0;for(const e of b.es){k++;if(n.log.length>=k){if(n.log[k-1].term!==e.term){n.log.length=k-1;n.log.push(e);add++}}else{n.log.push(e);add++}}
+  if(b.lc>n.commit)n.commit=Math.min(b.lc,b.pi+b.es.length);apply(n);
+  if(add&&b.es.some(e=>e.cmd.t!=='NOOP'))ev(n.i,'Replicated entries up to #'+n.log.length+'. Sent ACK.');
+  send(n.i,m.from,'AER',{term:n.term,ok:true,from:n.i,mi:b.pi+b.es.length})}
+ else if(m.type==='AER'){if(b.term>n.term){n.term=b.term;n.vote=null;n.role='follower';return}
+  if(n.role!=='leader'||b.term!==n.term)return;
+  if(b.ok){n.match[b.from]=Math.max(n.match[b.from],b.mi);n.next[b.from]=n.match[b.from]+1;
+   for(let x=n.log.length;x>n.commit;x--)if(n.log[x-1].term===n.term&&1+peers(n).filter(p=>n.match[p]>=x).length>=maj){n.commit=x;ev(n.i,'Quorum reached. commitIndex → '+x,'b');apply(n);break}}
+  else n.next[b.from]=Math.max(1,n.next[b.from]-1)}}
+function tick(){now+=50;
+ for(const n of nodes){if(!n.alive)continue;if(n.role==='leader'){if(now>=n.hb){n.hb=now+600;peers(n).forEach(p=>sendAE(n,p))}}else if(now>=n.dl)elect(n)}
+ const due=msgs.filter(m=>m.at<=now);msgs=msgs.filter(m=>m.at>now);
+ due.forEach(m=>{const d=nodes[m.to];if(d.alive&&!cut.has(key(m.from,m.to)))handle(d,m)});
+ pend=pend.filter(p=>{if(now-p.at>8000){toast('r','✖ No quorum: request not committed (leader '+N[p.node]+' cannot reach a majority).');return false}return true});ui()}
+/* ===== Client actions ===== */
+function submit(t,cmd){let n=nodes[t];
+ if(!n.alive){toast('r',N[t]+' is offline. Pick another target node.');return}
+ if(n.role!=='leader'){const l=n.leader;if(l==null||!nodes[l].alive){toast('r',N[t]+' knows no leader (election running). Retry shortly.');return}
+  toast('y','🔄 HTTP 307: '+N[t]+' follower redirected write to '+N[l]+' leader.');ev(t,'Redirected client write to '+N[l]);n=nodes[l]}
+ if(n.role!=='leader'){toast('r','Redirect target is no longer leader. Retry.');return}
+ n.log.push({term:n.term,cmd});const idx=n.log.length;pend.push({node:n.i,idx,term:n.term,at:now});n.hb=0;
+ ev(n.i,'Received '+cmd.t+'('+cmd.u+(cmd.inc?' → '+cmd.inc:'')+'). Appended entry #'+idx+', replicating…')}
+const mk=u=>({t:'ASSIGN',u,inc:'INC-'+(++incN),ty:$('ity').value,loc:$('loc').value||'Unknown'});
+function crash(i){const n=nodes[i];n.alive=false;n.role='follower';n.leader=null;ev(i,'VM CRASHED (process killed, disk WAL kept)','r')}
+function restart(i){const n=nodes[i];Object.assign(n,{alive:true,role:'follower',commit:0,applied:0,fleet:fresh(),leader:null});rd(n);ev(i,'VM restarted. Replaying WAL ('+n.log.length+' entries), waiting for leader','y')}
+function scen(s){const L=nodes.find(n=>n.alive&&n.role==='leader'),t=+$('target').value;
+ if(s==='A'){if(!L){toast('r','No leader yet.');return}const f=U.find(u=>L.fleet[u.id].st==='AVAILABLE');if(!f){toast('r','No available unit.');return}
+  const o=[0,1,2].find(i=>i!==L.i&&nodes[i].alive);toast('y','Scenario A: two operators grab '+f.id+' at the same time');
+  submit(L.i,{...mk(f.id)});if(o!=null)submit(o,{...mk(f.id)})}
+ if(s==='B'){if(L)crash(L.i);else toast('r','No leader to crash.')}
+ if(s==='C')nodes.forEach(n=>{if(!n.alive)restart(n.i)});
+ if(s==='D'){if(!L){toast('r','No leader to partition.');return}peers(L).forEach(p=>cut.add(key(L.i,p)));ev(L.i,'PARTITIONED: links to both peers cut','r');
+  setTimeout(()=>{const f=U.find(u=>L.fleet[u.id].st==='AVAILABLE');if(f&&L.alive)submit(L.i,mk(f.id))},500)}
+ if(s==='E'){cut.clear();ev(null,'All links healed','y')}}
+/* ===== UI ===== */
+function toast(c,t){const d=document.createElement('div');d.className='z '+c;d.textContent=t;$('toasts').appendChild(d);while($('toasts').children.length>4)$('toasts').firstChild.remove();setTimeout(()=>d.remove(),7000)}
+const set=(id,t)=>{const e=$(id);if(e.textContent!==t)e.textContent=t};
+function build(){
+ $('svg').innerHTML=[[0,1],[0,2],[1,2]].map(([a,b])=>`<line id="l${a}${b}" x1="${P[a].x}" y1="${P[a].y}" x2="${P[b].x}" y2="${P[b].y}" stroke="#334155" stroke-width="3"/><line data-l="${a}-${b}" x1="${P[a].x}" y1="${P[a].y}" x2="${P[b].x}" y2="${P[b].y}" stroke="transparent" stroke-width="22" style="cursor:pointer"/>`).join('')+'<g id="pk"></g>'+
+ [0,1,2].map(i=>`<circle id="c${i}" cx="${P[i].x}" cy="${P[i].y}" r="${i?44:50}" fill="#1E293B" stroke-width="4"/><text x="${P[i].x}" y="${P[i].y-2}" text-anchor="middle" fill="#E2E8F0" font-weight="600" font-size="14">${N[i]}</text><text id="cr${i}" x="${P[i].x}" y="${P[i].y+15}" text-anchor="middle" font-size="11" font-weight="600"></text>`).join('')+
+ '<g font-size="11" fill="#CBD5E1"><circle cx="20" cy="312" r="5" fill="#3B82F6"/><text x="30" y="316">AppendEntries</text><circle cx="150" cy="312" r="5" fill="#4ADE80"/><text x="160" y="316">Append reply</text><circle cx="270" cy="312" r="5" fill="#A78BFA"/><text x="280" y="316">RequestVote</text></g>';
+ $('cards').innerHTML=[0,1,2].map(i=>`<div class="n" id="k${i}"><div class="nh">${N[i]} <small>VM ${IP[i]}</small></div><div style="margin:8px 0"><span class="pill" id="r${i}"></span></div><div class="k"><span>Term</span><b id="t${i}"></b></div><div class="k"><span>Voted for</span><b id="v${i}"></b></div><div class="k"><span>Commit / Last</span><b id="m${i}"></b></div><div class="k"><span>Timer</span><b id="d${i}"></b></div><h2 style="margin-top:8px">Replicated WAL</h2><div class="wal" id="w${i}"></div><button class="x" data-x="${i}" id="x${i}">💥 Crash VM</button></div>`).join('');
+ $('fleet').innerHTML='<div class="r" style="color:var(--mu);font-weight:600;border:0"><span>Unit</span><span>Region</span><span>Type</span><span>Status</span><span>Incident</span><span>Action</span></div>'+U.map(u=>`<div class="r"><span>${u.id}</span><span>${N[u.reg]}</span><span>${u.ty}</span><span id="s-${u.id}"></span><span id="i-${u.id}"></span><button data-d="${u.id}" id="a-${u.id}"></button></div>`).join('');
+ fillAmb()}
+function fillAmb(){$('amb').innerHTML=U.filter(u=>u.reg==$('reg').value).map(u=>`<option>${u.id}</option>`).join('');$('loc').value=LOCS[$('reg').value]}
+const RC={leader:['LEADER','#3B82F6','#22D3EE'],follower:['FOLLOWER','#475569','#64748B'],candidate:['CANDIDATE','#7C3AED','#A78BFA']};
+function ui(){const al=nodes.filter(n=>n.alive),mx=Math.max(...nodes.map(n=>n.term));
+ set('hTerm','Term '+mx);set('hQ',al.length+'/3 nodes active');$('hQ').style.background=al.length>=maj?'#14532D':'#7F1D1D';
+ const ok=al.some(l=>l.role==='leader'&&al.some(p=>p.i!==l.i&&!cut.has(key(l.i,p.i))));
+ const h=al.length<maj?['● NO QUORUM','#7F1D1D']:ok?['● HEALTHY','#14532D']:['● ELECTING / DEGRADED','#713F12'];set('hH',h[0]);$('hH').style.background=h[1];
+ [[0,1],[0,2],[1,2]].forEach(([a,b])=>{const e=$('l'+a+b),c=cut.has(key(a,b));e.setAttribute('stroke',c?'#F87171':'#334155');e.setAttribute('stroke-dasharray',c?'8 6':'')});
+ nodes.forEach(n=>{const i=n.i,r=n.alive?RC[n.role]:['OFFLINE / CRASHED','#7F1D1D','#F87171'];
+  set('cr'+i,r[0]);$('cr'+i).setAttribute('fill',r[2]);$('c'+i).setAttribute('stroke',r[2]);$('c'+i).style.opacity=n.alive?1:.45;
+  set('r'+i,r[0]);$('r'+i).style.background=r[1];$('k'+i).style.opacity=n.alive?1:.55;$('k'+i).style.borderColor=n.alive&&n.role==='leader'?'#3B82F6':'';
+  set('t'+i,''+n.term);set('v'+i,n.vote==null?'—':N[n.vote]);set('m'+i,n.commit+' / '+n.log.length);
+  set('d'+i,!n.alive?'—':n.role==='leader'?'Heartbeats 600 ms':'Election in '+Math.max(0,(n.dl-now)/1000).toFixed(1)+'s');
+  const sig=n.log.map(e=>e.term).join()+'|'+n.commit,w=$('w'+i);if(w.dataset.s!==sig){w.dataset.s=sig;w.innerHTML=n.log.slice(-6).map((e,k,a)=>{const x=n.log.length-a.length+k+1;return `<span class="w ${x>n.commit?'u':''}">#${x} T${e.term}${e.cmd.t==='NOOP'?' ·':''}</span>`}).join('')||'<small style="color:var(--mu)">empty</small>'}
+  set('x'+i,n.alive?'💥 Crash VM':'🔄 Restart VM')});
+ const v=nodes[+$('target').value];set('ft','Zone D · Fleet state as seen by '+N[v.i]+(v.alive?'':' (OFFLINE)'));$('fleet').style.opacity=v.alive?1:.4;
+ U.forEach(u=>{const f=v.fleet[u.id],b=f.st==='BUSY';set('s-'+u.id,(b?'● BUSY':'● AVAILABLE'));$('s-'+u.id).style.color=b?'#F87171':'#4ADE80';
+  set('i-'+u.id,b?f.inc.id+': '+f.inc.ty+' ('+f.inc.loc+')':'—');set('a-'+u.id,b?'Release':'Dispatch')});
+ if(lc!==0){lc=0;$('log').innerHTML=logv.slice(-12).map(l=>`<div style="color:${{r:'#F87171',y:'#FACC15',b:'#60A5FA',p:'#C4B5FD'}[l.c]||'inherit'}">[${l.t}s] ${l.n?l.n+': ':''}${l.txt}</div>`).join('')}
+ $('pk').innerHTML=msgs.map(m=>{const t=Math.min(1,(now-m.s)/(m.at-m.s)),a=P[m.from],b=P[m.to];return `<circle r="5" cx="${a.x+(b.x-a.x)*t}" cy="${a.y+(b.y-a.y)*t}" fill="${COL[m.type]}"/>`}).join('')}
+document.addEventListener('click',e=>{const t=e.target.closest('[data-l],[data-x],[data-d],[data-s]');if(!t)return;
+ if(t.dataset.l){const[a,b]=t.dataset.l.split('-'),k=key(+a,+b);cut.has(k)?cut.delete(k):cut.add(k);ev(null,'Link '+N[a]+' ↔ '+N[b]+(cut.has(k)?' CUT':' healed'),cut.has(k)?'r':'y')}
+ else if(t.dataset.x!=null){const i=+t.dataset.x;nodes[i].alive?crash(i):restart(i)}
+ else if(t.dataset.d){const u=t.dataset.d;submit(+$('target').value,nodes[+$('target').value].fleet[u].st==='BUSY'?{t:'RELEASE',u}:mk(u))}
+ else scen(t.dataset.s)});
+$('send').onclick=()=>submit(+$('target').value,mk($('amb').value));
+$('reg').onchange=fillAmb;
+$('dly').onclick=()=>{dly=dly===1?2:dly===2?5:1;$('dly').textContent='Simulate delay: '+dly+'x'};
+$('rst').onclick=()=>{init();$('toasts').innerHTML=''};
+init();build();setInterval(tick,50);
+</script>
+</body>
+</html>
