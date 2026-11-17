@@ -53,3 +53,15 @@ Regional Raft groups can distribute load, but assignments across regions require
 ## Intended use
 
 Academic prototype and simulation using synthetic data. Operational emergency dispatch is outside the project scope.
+
+## Running (M1: messaging and logging)
+
+Requires [uv](https://docs.astral.sh/uv/). Node addresses live in `config.json`; the `127.0.0.1` entries are for local testing and must be replaced by the real VM IPs.
+
+```sh
+uv sync
+uv run pytest
+uv run python -m deds.node --id helsinki   # repeat with tampere and turku, one per terminal or VM
+```
+
+Each node sends `Hello` to both peers every 2 seconds and writes JSON-lines events to `logs/<node>.jsonl`.
