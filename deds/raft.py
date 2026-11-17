@@ -1,16 +1,17 @@
-"""Raft consensus engine: leader election, terms, heartbeats, and log replication.
+"""Raft consensus engine: leader election, terms, heartbeats, log replication, and WAL persistence.
 
 Implements the Raft consensus algorithm rules (§5.1, §5.2, §5.3, §5.4):
 - Leader election with randomized timeouts and log freshness checks.
 - Leader state initialization (next_index, match_index) and NOOP entry on election.
 - Log replication via AppendEntries RPCs with consistency checks (prevLogIndex, prevLogTerm).
-- Log repair: backs up next_index on mismatch until logs converge.
+- Write-Ahead Log (WAL) persistence: entries and metadata are fsynced to disk before replying.
+- Crash recovery: term, vote, and log entries are reloaded on startup.
+- Log repair: backs up next_index on mismatch until logs converge; truncates conflicting entries.
 - Majority commit rule (§5.4.2) for current-term entries.
 """
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
 from enum import Enum
 import logging
 import random
@@ -18,31 +19,13 @@ from typing import Dict, List, Optional, Set, Tuple
 
 from deds.log import log_event
 from deds.messaging import Message, Transport
-from deds.storage import MetadataStorage
+from deds.storage import LogEntry, MetadataStorage, WALStorage
 
 
 class Role(str, Enum):
     FOLLOWER = "FOLLOWER"
     CANDIDATE = "CANDIDATE"
     LEADER = "LEADER"
-
-
-@dataclass
-class LogEntry:
-    index: int
-    term: int
-    command: dict = field(default_factory=dict)
-
-    def to_dict(self) -> dict:
-        return {"index": self.index, "term": self.term, "command": self.command}
-
-    @classmethod
-    def from_dict(cls, data: dict) -> "LogEntry":
-        return cls(
-            index=int(data.get("index", 0)),
-            term=int(data.get("term", 0)),
-            command=data.get("command", {}),
-        )
 
 
 class RaftNode:
@@ -53,6 +36,7 @@ class RaftNode:
         transport: Transport,
         storage: MetadataStorage,
         logger: logging.Logger,
+        wal: Optional[WALStorage] = None,
         election_timeout_range: Tuple[float, float] = (1.5, 3.0),
         heartbeat_interval: float = 0.5,
     ):
@@ -60,14 +44,20 @@ class RaftNode:
         self.peers = peers
         self.transport = transport
         self.storage = storage
+        self.wal = wal or WALStorage(storage.data_dir, node_id)
         self.logger = logger
         self.election_timeout_range = election_timeout_range
         self.heartbeat_interval = heartbeat_interval
 
         # Persistent state on all servers
         self.current_term, self.voted_for = self.storage.load()
-        # 1-based log indexing with a sentinel entry at index 0
-        self.log: List[LogEntry] = [LogEntry(index=0, term=0, command={})]
+
+        # Replay WAL from disk on startup (§5.2, M4)
+        disk_entries = self.wal.load()
+        if disk_entries:
+            self.log: List[LogEntry] = [LogEntry(index=0, term=0, command={})] + disk_entries
+        else:
+            self.log: List[LogEntry] = [LogEntry(index=0, term=0, command={})]
 
         # Volatile state on all servers
         self.role: Role = Role.FOLLOWER
@@ -116,6 +106,7 @@ class RaftNode:
             term=self.current_term,
             voted_for=self.voted_for,
             last_log_index=self.last_log_index,
+            recovered_entries=len(self.log) - 1,
         )
         self._reset_election_timer()
 
@@ -242,9 +233,10 @@ class RaftNode:
             self.next_index[peer] = self.last_log_index + 1
             self.match_index[peer] = 0
 
-        # Append NOOP entry on election (§8 / project requirement)
+        # Append NOOP entry on election and persist to disk (M4)
         noop_entry = LogEntry(index=len(self.log), term=self.current_term, command={"type": "NOOP"})
         self.log.append(noop_entry)
+        self.wal.append([noop_entry])
 
         log_event(
             self.logger,
@@ -287,7 +279,7 @@ class RaftNode:
         )
 
     # -------------------------------------------------------------------------
-    # Client Command Proposal (Module 3)
+    # Client Command Proposal (Module 3 & 4)
     # -------------------------------------------------------------------------
 
     async def propose(self, command: dict, timeout: float = 2.0) -> Tuple[bool, int, Optional[str]]:
@@ -302,6 +294,9 @@ class RaftNode:
 
             entry = LogEntry(index=len(self.log), term=self.current_term, command=command)
             self.log.append(entry)
+            # Persist to disk before sending RPCs (M4)
+            self.wal.append([entry])
+
             index = entry.index
             term = self.current_term
 
@@ -521,14 +516,25 @@ class RaftNode:
             insert_index = prev_log_index + 1
             new_entries = [LogEntry.from_dict(d) for d in entries_data]
 
+            truncated = False
+            entries_to_append: List[LogEntry] = []
+
             for i, entry in enumerate(new_entries):
                 target_idx = insert_index + i
                 if target_idx < len(self.log):
                     if self.log[target_idx].term != entry.term:
+                        # Conflicting uncommitted entry: truncate in memory and on disk (M4)
                         self.log = self.log[:target_idx]
                         self.log.append(entry)
+                        self.wal.rewrite(self.log[1:])
+                        truncated = True
                 else:
                     self.log.append(entry)
+                    entries_to_append.append(entry)
+
+            # Persist newly appended entries to disk before replying (M4)
+            if not truncated and entries_to_append:
+                self.wal.append(entries_to_append)
 
             # 4. If leaderCommit > commit_index, advance commit_index (§5.3)
             if leader_commit > self.commit_index:
