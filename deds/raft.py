@@ -1,19 +1,20 @@
-"""Raft consensus engine: leader election, terms, heartbeats, and roles.
+"""Raft consensus engine: leader election, terms, heartbeats, and log replication.
 
-Implements the Raft consensus algorithm rules for leader election (§5.1, §5.2):
-- Followers transition to Candidates when election timeouts elapse.
-- Candidates increment terms, vote for themselves, and send RequestVote RPCs.
-- Majority votes elect a Leader.
-- Leaders periodically send AppendEntries heartbeats to maintain authority.
-- Nodes step down to Follower whenever a higher term is observed.
+Implements the Raft consensus algorithm rules (§5.1, §5.2, §5.3, §5.4):
+- Leader election with randomized timeouts and log freshness checks.
+- Leader state initialization (next_index, match_index) and NOOP entry on election.
+- Log replication via AppendEntries RPCs with consistency checks (prevLogIndex, prevLogTerm).
+- Log repair: backs up next_index on mismatch until logs converge.
+- Majority commit rule (§5.4.2) for current-term entries.
 """
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass, field
 from enum import Enum
 import logging
 import random
-from typing import Dict, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from deds.log import log_event
 from deds.messaging import Message, Transport
@@ -24,6 +25,24 @@ class Role(str, Enum):
     FOLLOWER = "FOLLOWER"
     CANDIDATE = "CANDIDATE"
     LEADER = "LEADER"
+
+
+@dataclass
+class LogEntry:
+    index: int
+    term: int
+    command: dict = field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        return {"index": self.index, "term": self.term, "command": self.command}
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "LogEntry":
+        return cls(
+            index=int(data.get("index", 0)),
+            term=int(data.get("term", 0)),
+            command=data.get("command", {}),
+        )
 
 
 class RaftNode:
@@ -45,23 +64,28 @@ class RaftNode:
         self.election_timeout_range = election_timeout_range
         self.heartbeat_interval = heartbeat_interval
 
-        # Persistent state
+        # Persistent state on all servers
         self.current_term, self.voted_for = self.storage.load()
+        # 1-based log indexing with a sentinel entry at index 0
+        self.log: List[LogEntry] = [LogEntry(index=0, term=0, command={})]
 
-        # Volatile state
+        # Volatile state on all servers
         self.role: Role = Role.FOLLOWER
         self.leader_id: Optional[str] = None
+        self.commit_index: int = 0
+        self.last_applied: int = 0
         self.votes_received: Set[str] = set()
 
-        # Placeholders for log state (expanded in M3)
-        self.last_log_index: int = 0
-        self.last_log_term: int = 0
+        # Volatile state on leaders (re-initialized after election)
+        self.next_index: Dict[str, int] = {}
+        self.match_index: Dict[str, int] = {}
 
         # Concurrency & timers
         self._lock = asyncio.Lock()
         self._running: bool = False
         self._election_timer_task: Optional[asyncio.Task] = None
         self._heartbeat_task: Optional[asyncio.Task] = None
+        self._commit_events: Dict[int, asyncio.Event] = {}
 
     @property
     def total_nodes(self) -> int:
@@ -70,6 +94,14 @@ class RaftNode:
     @property
     def majority(self) -> int:
         return (self.total_nodes // 2) + 1
+
+    @property
+    def last_log_index(self) -> int:
+        return len(self.log) - 1
+
+    @property
+    def last_log_term(self) -> int:
+        return self.log[-1].term
 
     async def start(self) -> None:
         """Register RPC handlers and start the Raft node in Follower state."""
@@ -83,6 +115,7 @@ class RaftNode:
             role=self.role.value,
             term=self.current_term,
             voted_for=self.voted_for,
+            last_log_index=self.last_log_index,
         )
         self._reset_election_timer()
 
@@ -93,6 +126,10 @@ class RaftNode:
             self._election_timer_task.cancel()
         if self._heartbeat_task and not self._heartbeat_task.done():
             self._heartbeat_task.cancel()
+        # Wake up any pending proposal callers with failure
+        for event in self._commit_events.values():
+            event.set()
+        self._commit_events.clear()
         log_event(self.logger, "raft_stopped", role=self.role.value, term=self.current_term)
 
     # -------------------------------------------------------------------------
@@ -147,25 +184,26 @@ class RaftNode:
         )
         self._reset_election_timer()
 
-        # If single node cluster (e.g. testing), immediately become leader
         if len(self.votes_received) >= self.majority:
             await self._become_leader_locked()
             return
 
         election_term = self.current_term
-        # Send RequestVote RPCs in background to all peers
-        for peer in self.peers:
-            asyncio.create_task(self._send_request_vote(peer, election_term))
+        last_idx = self.last_log_index
+        last_term = self.last_log_term
 
-    async def _send_request_vote(self, peer: str, term: int) -> None:
+        for peer in self.peers:
+            asyncio.create_task(self._send_request_vote(peer, election_term, last_idx, last_term))
+
+    async def _send_request_vote(self, peer: str, term: int, last_idx: int, last_term: int) -> None:
         msg = self.transport.message(
             "RequestVote",
             peer,
             {
                 "term": term,
                 "candidateId": self.node_id,
-                "lastLogIndex": self.last_log_index,
-                "lastLogTerm": self.last_log_term,
+                "lastLogIndex": last_idx,
+                "lastLogTerm": last_term,
             },
         )
         reply = await self.transport.send(msg)
@@ -173,7 +211,6 @@ class RaftNode:
             return
 
         async with self._lock:
-            # Check if reply is still relevant
             if not self._running or self.role != Role.CANDIDATE or self.current_term != term:
                 return
 
@@ -200,17 +237,32 @@ class RaftNode:
         if self._election_timer_task and not self._election_timer_task.done():
             self._election_timer_task.cancel()
 
+        # Initialize leader replication tracking
+        for peer in self.peers:
+            self.next_index[peer] = self.last_log_index + 1
+            self.match_index[peer] = 0
+
+        # Append NOOP entry on election (§8 / project requirement)
+        noop_entry = LogEntry(index=len(self.log), term=self.current_term, command={"type": "NOOP"})
+        self.log.append(noop_entry)
+
         log_event(
             self.logger,
             "elected_leader",
             role=self.role.value,
             term=self.current_term,
             votes=len(self.votes_received),
+            noop_index=noop_entry.index,
         )
 
         if self._heartbeat_task and not self._heartbeat_task.done():
             self._heartbeat_task.cancel()
         self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
+
+        # Trigger immediate replication of the NOOP entry to assert authority
+        term = self.current_term
+        for peer in self.peers:
+            asyncio.create_task(self._replicate_to_peer(peer, term))
 
     async def _step_down_locked(self, new_term: int, new_leader: Optional[str] = None) -> None:
         """Step down to Follower on seeing a higher term or valid leader."""
@@ -235,11 +287,48 @@ class RaftNode:
         )
 
     # -------------------------------------------------------------------------
-    # Heartbeat Loop (Leader)
+    # Client Command Proposal (Module 3)
+    # -------------------------------------------------------------------------
+
+    async def propose(self, command: dict, timeout: float = 2.0) -> Tuple[bool, int, Optional[str]]:
+        """Submit a command to the cluster.
+        
+        Returns:
+            (success: bool, commit_index: int, leader_hint: Optional[str])
+        """
+        async with self._lock:
+            if self.role != Role.LEADER:
+                return False, 0, self.leader_id
+
+            entry = LogEntry(index=len(self.log), term=self.current_term, command=command)
+            self.log.append(entry)
+            index = entry.index
+            term = self.current_term
+
+            event = asyncio.Event()
+            self._commit_events[index] = event
+
+            log_event(self.logger, "command_proposed", index=index, term=term, command=command)
+
+        # Trigger immediate replication to all peers
+        for peer in self.peers:
+            asyncio.create_task(self._replicate_to_peer(peer, term))
+
+        try:
+            await asyncio.wait_for(event.wait(), timeout=timeout)
+            return True, index, None
+        except asyncio.TimeoutError:
+            log_event(self.logger, "command_timeout", index=index, term=term)
+            return False, index, self.leader_id
+        finally:
+            self._commit_events.pop(index, None)
+
+    # -------------------------------------------------------------------------
+    # Replication & Heartbeat Loop (Leader)
     # -------------------------------------------------------------------------
 
     async def _heartbeat_loop(self) -> None:
-        """Leader periodically broadcasts AppendEntries heartbeats."""
+        """Leader periodically broadcasts AppendEntries to all peers."""
         try:
             while self._running:
                 async with self._lock:
@@ -247,27 +336,37 @@ class RaftNode:
                         break
                     term = self.current_term
 
-                # Broadcast empty AppendEntries to all peers
                 for peer in self.peers:
-                    asyncio.create_task(self._send_heartbeat(peer, term))
+                    asyncio.create_task(self._replicate_to_peer(peer, term))
 
                 await asyncio.sleep(self.heartbeat_interval)
         except asyncio.CancelledError:
             pass
 
-    async def _send_heartbeat(self, peer: str, term: int) -> None:
-        msg = self.transport.message(
-            "AppendEntries",
-            peer,
-            {
-                "term": term,
-                "leaderId": self.node_id,
-                "prevLogIndex": self.last_log_index,
-                "prevLogTerm": self.last_log_term,
-                "entries": [],
-                "leaderCommit": 0,
-            },
-        )
+    async def _replicate_to_peer(self, peer: str, term: int) -> None:
+        """Replicate log entries (or send heartbeat) to a specific peer."""
+        async with self._lock:
+            if not self._running or self.role != Role.LEADER or self.current_term != term:
+                return
+
+            next_idx = self.next_index.get(peer, self.last_log_index + 1)
+            prev_idx = next_idx - 1
+            prev_term = self.log[prev_idx].term if prev_idx < len(self.log) else 0
+            entries = [e.to_dict() for e in self.log[next_idx:]]
+
+            msg = self.transport.message(
+                "AppendEntries",
+                peer,
+                {
+                    "term": self.current_term,
+                    "leaderId": self.node_id,
+                    "prevLogIndex": prev_idx,
+                    "prevLogTerm": prev_term,
+                    "entries": entries,
+                    "leaderCommit": self.commit_index,
+                },
+            )
+
         reply = await self.transport.send(msg)
         if reply is None:
             return
@@ -279,6 +378,52 @@ class RaftNode:
             reply_term = reply.payload.get("term", 0)
             if reply_term > self.current_term:
                 await self._step_down_locked(reply_term)
+                return
+
+            if reply.payload.get("success"):
+                match_idx = reply.payload.get("matchIndex", 0)
+                self.match_index[peer] = max(self.match_index.get(peer, 0), match_idx)
+                self.next_index[peer] = self.match_index[peer] + 1
+                await self._maybe_advance_commit_index_locked()
+            else:
+                # Log inconsistency: back up next_index and retry (§5.3)
+                self.next_index[peer] = max(1, self.next_index.get(peer, 2) - 1)
+                log_event(
+                    self.logger,
+                    "log_inconsistency_backoff",
+                    peer=peer,
+                    backed_up_next_index=self.next_index[peer],
+                )
+                asyncio.create_task(self._replicate_to_peer(peer, term))
+
+    async def _maybe_advance_commit_index_locked(self) -> None:
+        """Advance commit_index if entry from current term is replicated on a majority (§5.3, §5.4.2)."""
+        for N in range(self.last_log_index, self.commit_index, -1):
+            if self.log[N].term != self.current_term:
+                # Raft rule: only commit entries from current term by counting replicas
+                continue
+
+            # Leader has the entry locally
+            count = 1
+            for peer in self.peers:
+                if self.match_index.get(peer, 0) >= N:
+                    count += 1
+
+            if count >= self.majority:
+                old_commit = self.commit_index
+                self.commit_index = N
+                log_event(
+                    self.logger,
+                    "commit_index_advanced",
+                    old_commit=old_commit,
+                    new_commit=self.commit_index,
+                    term=self.current_term,
+                )
+                # Wake up any waiting callers
+                for idx in range(old_commit + 1, self.commit_index + 1):
+                    if idx in self._commit_events:
+                        self._commit_events[idx].set()
+                break
 
     # -------------------------------------------------------------------------
     # RPC Handlers (Incoming from Network)
@@ -294,13 +439,6 @@ class RaftNode:
         async with self._lock:
             # 1. Reply false if term < current_term (§5.1)
             if c_term < self.current_term:
-                log_event(
-                    self.logger,
-                    "vote_rejected_stale_term",
-                    candidate=c_id,
-                    c_term=c_term,
-                    current_term=self.current_term,
-                )
                 return self.transport.message(
                     "VoteReply", msg.src, {"term": self.current_term, "voteGranted": False}
                 )
@@ -312,7 +450,7 @@ class RaftNode:
             # 2. Check if vote can be granted (§5.2, §5.4)
             can_vote = self.voted_for is None or self.voted_for == c_id
 
-            # Candidate's log must be at least as up-to-date as receiver's log (§5.4)
+            # Candidate's log must be at least as up-to-date as receiver's log (§5.4.1)
             log_ok = (c_last_log_term > self.last_log_term) or (
                 c_last_log_term == self.last_log_term and c_last_log_index >= self.last_log_index
             )
@@ -321,12 +459,7 @@ class RaftNode:
                 self.voted_for = c_id
                 self.storage.save(self.current_term, self.voted_for)
                 self._reset_election_timer()
-                log_event(
-                    self.logger,
-                    "vote_granted",
-                    candidate=c_id,
-                    term=self.current_term,
-                )
+                log_event(self.logger, "vote_granted", candidate=c_id, term=self.current_term)
                 return self.transport.message(
                     "VoteReply", msg.src, {"term": self.current_term, "voteGranted": True}
                 )
@@ -347,36 +480,68 @@ class RaftNode:
         payload = msg.payload
         l_term = payload.get("term", 0)
         l_id = payload.get("leaderId", msg.src)
+        prev_log_index = payload.get("prevLogIndex", 0)
+        prev_log_term = payload.get("prevLogTerm", 0)
+        entries_data = payload.get("entries", [])
+        leader_commit = payload.get("leaderCommit", 0)
 
         async with self._lock:
             # 1. Reply false if term < current_term (§5.1)
             if l_term < self.current_term:
-                log_event(
-                    self.logger,
-                    "heartbeat_rejected_stale_term",
-                    leader=l_id,
-                    l_term=l_term,
-                    current_term=self.current_term,
-                )
                 return self.transport.message(
-                    "AppendReply", msg.src, {"term": self.current_term, "success": False, "matchIndex": 0}
+                    "AppendReply",
+                    msg.src,
+                    {"term": self.current_term, "success": False, "matchIndex": self.last_log_index},
                 )
 
             # If term > current_term, step down
             if l_term > self.current_term:
                 await self._step_down_locked(l_term, new_leader=l_id)
             else:
-                # Valid heartbeat from current leader
                 self.role = Role.FOLLOWER
                 self.leader_id = l_id
                 self._reset_election_timer()
 
-            log_event(
-                self.logger,
-                "heartbeat_accepted",
-                leader=l_id,
-                term=self.current_term,
-            )
+            # 2. Reply false if log doesn't contain an entry at prevLogIndex matching prevLogTerm (§5.3)
+            if prev_log_index >= len(self.log) or self.log[prev_log_index].term != prev_log_term:
+                log_event(
+                    self.logger,
+                    "append_rejected_log_mismatch",
+                    prev_log_index=prev_log_index,
+                    prev_log_term=prev_log_term,
+                    local_last_index=self.last_log_index,
+                )
+                return self.transport.message(
+                    "AppendReply",
+                    msg.src,
+                    {"term": self.current_term, "success": False, "matchIndex": self.last_log_index},
+                )
+
+            # 3. If an existing entry conflicts with a new one, delete existing entry and following entries (§5.3)
+            insert_index = prev_log_index + 1
+            new_entries = [LogEntry.from_dict(d) for d in entries_data]
+
+            for i, entry in enumerate(new_entries):
+                target_idx = insert_index + i
+                if target_idx < len(self.log):
+                    if self.log[target_idx].term != entry.term:
+                        self.log = self.log[:target_idx]
+                        self.log.append(entry)
+                else:
+                    self.log.append(entry)
+
+            # 4. If leaderCommit > commit_index, advance commit_index (§5.3)
+            if leader_commit > self.commit_index:
+                old_commit = self.commit_index
+                self.commit_index = min(leader_commit, self.last_log_index)
+                log_event(
+                    self.logger,
+                    "follower_commit_advanced",
+                    old_commit=old_commit,
+                    new_commit=self.commit_index,
+                    leader_commit=leader_commit,
+                )
+
             return self.transport.message(
                 "AppendReply",
                 msg.src,
