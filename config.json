@@ -1,7 +1,7 @@
 {
   "nodes": {
-    "helsinki": {"host": "127.0.0.1", "port": 8001},
-    "tampere": {"host": "127.0.0.1", "port": 8002},
-    "turku": {"host": "127.0.0.1", "port": 8003}
+    "helsinki": {"host": "svm-11.cs.helsinki.fi", "port": 8001},
+    "tampere": {"host": "svm-11-2.cs.helsinki.fi", "port": 8002},
+    "turku": {"host": "svm-11-3.cs.helsinki.fi", "port": 8003}
   }
 }
