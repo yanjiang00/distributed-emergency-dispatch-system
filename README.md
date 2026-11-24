@@ -54,7 +54,7 @@ Regional Raft groups can distribute load, but assignments across regions require
 
 Academic prototype and simulation using synthetic data. Operational emergency dispatch is outside the project scope.
 
-## Running (M1: messaging and logging)
+## Running
 
 Requires [uv](https://docs.astral.sh/uv/). Node addresses live in `config.json`; the `127.0.0.1` entries are for local testing and must be replaced by the real VM IPs.
 
@@ -64,4 +64,18 @@ uv run pytest
 uv run python -m deds.node --id helsinki   # repeat with tampere and turku, one per terminal or VM
 ```
 
-Each node sends `Hello` to both peers every 2 seconds and writes JSON-lines events to `logs/<node>.jsonl`.
+Each node writes JSON-lines events to `logs/<node>.jsonl` and persists its Raft state under `data/`.
+
+### Client API (M6)
+
+Send requests to any node; followers answer `307` with the leader's URL (`curl -L` follows it).
+
+```sh
+curl -L -H 'Content-Type: application/json' localhost:8001/dispatch \
+  -d '{"request_id":"r1","unit_id":"HEL-AMB-1","incident_id":"INC-1","incident_type":"Fall","location":"Kallio"}'
+curl -L -H 'Content-Type: application/json' localhost:8001/release -d '{"request_id":"r2","unit_id":"HEL-AMB-1"}'
+curl -L localhost:8001/state            # leader-confirmed read
+curl localhost:8002/state?local=1       # this node's state, may lag
+```
+
+The fleet is fixed at 9 ambulances (`HEL-AMB-1` to `TUR-AMB-3`). Status codes: `200` applied, `409` rejected (for example, unit already assigned), `503` no leader known, `504` outcome unknown (retry with the same `request_id`), `400` malformed request. See `deds/api.py` and `deds/state.py`.

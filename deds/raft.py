@@ -15,7 +15,7 @@ import asyncio
 from enum import Enum
 import logging
 import random
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from deds.log import log_event
 from deds.messaging import Message, Transport
@@ -39,8 +39,10 @@ class RaftNode:
         wal: Optional[WALStorage] = None,
         election_timeout_range: Tuple[float, float] = (1.5, 3.0),
         heartbeat_interval: float = 0.5,
+        apply_fn: Optional[Callable[[dict], object]] = None,
     ):
         self.node_id = node_id
+        self.apply_fn = apply_fn
         self.peers = peers
         self.transport = transport
         self.storage = storage
@@ -421,11 +423,22 @@ class RaftNode:
                     new_commit=self.commit_index,
                     term=self.current_term,
                 )
+                # Apply before waking callers so propose() sees the result in the state machine
+                self._apply_committed_locked()
                 # Wake up any waiting callers
                 for idx in range(old_commit + 1, self.commit_index + 1):
                     if idx in self._commit_events:
                         self._commit_events[idx].set()
                 break
+
+    def _apply_committed_locked(self) -> None:
+        """Apply committed entries to the state machine in log order (M5)."""
+        while self.last_applied < self.commit_index:
+            self.last_applied += 1
+            entry = self.log[self.last_applied]
+            result = self.apply_fn(entry.command) if self.apply_fn else None
+            if entry.command.get("type") != "NOOP":
+                log_event(self.logger, "command_applied", index=entry.index, command=entry.command, result=result)
 
     # -------------------------------------------------------------------------
     # RPC Handlers (Incoming from Network)
@@ -547,7 +560,8 @@ class RaftNode:
             # 4. If leaderCommit > commit_index, advance commit_index (§5.3)
             if leader_commit > self.commit_index:
                 old_commit = self.commit_index
-                self.commit_index = min(leader_commit, self.last_log_index)
+                # Only entries verified by this RPC are known to match the leader (§5.3)
+                self.commit_index = max(old_commit, min(leader_commit, prev_log_index + len(new_entries)))
                 log_event(
                     self.logger,
                     "follower_commit_advanced",
@@ -555,6 +569,7 @@ class RaftNode:
                     new_commit=self.commit_index,
                     leader_commit=leader_commit,
                 )
+                self._apply_committed_locked()
 
             # Standard Raft rule: matchIndex is the index of last entry appended from this RPC (§5.3)
             match_index = prev_log_index + len(new_entries)
