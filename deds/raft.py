@@ -311,7 +311,14 @@ class RaftNode:
 
         try:
             await asyncio.wait_for(event.wait(), timeout=timeout)
-            return True, index, None
+            async with self._lock:
+                if (
+                    self.commit_index >= index
+                    and index < len(self.log)
+                    and self.log[index].term == term
+                ):
+                    return True, index, None
+                return False, index, self.leader_id
         except asyncio.TimeoutError:
             log_event(self.logger, "command_timeout", index=index, term=term)
             return False, index, self.leader_id
@@ -523,17 +530,18 @@ class RaftNode:
                 target_idx = insert_index + i
                 if target_idx < len(self.log):
                     if self.log[target_idx].term != entry.term:
-                        # Conflicting uncommitted entry: truncate in memory and on disk (M4)
+                        # Conflicting uncommitted entry: truncate in memory (M4)
                         self.log = self.log[:target_idx]
                         self.log.append(entry)
-                        self.wal.rewrite(self.log[1:])
                         truncated = True
                 else:
                     self.log.append(entry)
                     entries_to_append.append(entry)
 
-            # Persist newly appended entries to disk before replying (M4)
-            if not truncated and entries_to_append:
+            # Persist changes to disk before replying (M4)
+            if truncated:
+                self.wal.rewrite(self.log[1:])
+            elif entries_to_append:
                 self.wal.append(entries_to_append)
 
             # 4. If leaderCommit > commit_index, advance commit_index (§5.3)
@@ -548,8 +556,11 @@ class RaftNode:
                     leader_commit=leader_commit,
                 )
 
+            # Standard Raft rule: matchIndex is the index of last entry appended from this RPC (§5.3)
+            match_index = prev_log_index + len(new_entries)
+
             return self.transport.message(
                 "AppendReply",
                 msg.src,
-                {"term": self.current_term, "success": True, "matchIndex": self.last_log_index},
+                {"term": self.current_term, "success": True, "matchIndex": match_index},
             )

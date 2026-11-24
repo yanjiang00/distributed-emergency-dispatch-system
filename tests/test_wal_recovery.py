@@ -208,3 +208,99 @@ async def test_leader_kill_and_restart_recovers_wal(tmp_path: Path):
     finally:
         for n in nodes.values():
             await n.stop()
+
+
+@pytest.mark.asyncio
+async def test_follower_conflict_truncation_persists_subsequent_entries(tmp_path: Path):
+    """Bug fix test: entries after a conflicting entry must be persisted to disk.
+    
+    Repro: follower log [1:t1, 2:t1].
+    AppendEntries arrives with prev=1 and entries [2:t2, 3:t2, 4:t2].
+    After handling and restart, all entries (1..4) must be on disk.
+    """
+    transport = DirectTransport("node1", ["peer"], ClusterNetwork())
+    storage = MetadataStorage(tmp_path / "node1", "node1")
+    wal = WALStorage(tmp_path / "node1", "node1")
+    logger = setup_logger("test_trunc_persist")
+
+    node = RaftNode(
+        node_id="node1",
+        peers=transport.peers,
+        transport=transport,
+        storage=storage,
+        wal=wal,
+        logger=logger,
+    )
+    # Seed initial entries on disk & in-memory: 1:t1, 2:t1
+    e1 = LogEntry(index=1, term=1, command={"type": "NOOP"})
+    e2_old = LogEntry(index=2, term=1, command={"type": "OLD"})
+    wal.append([e1, e2_old])
+    node.log.extend([e1, e2_old])
+    node.current_term = 2
+
+    # Leader sends AppendEntries with prevLogIndex=1, prevLogTerm=1, and entries [2:t2, 3:t2, 4:t2]
+    e2_new = LogEntry(index=2, term=2, command={"type": "NEW2"})
+    e3_new = LogEntry(index=3, term=2, command={"type": "NEW3"})
+    e4_new = LogEntry(index=4, term=2, command={"type": "NEW4"})
+
+    req_msg = transport.message(
+        "AppendEntries",
+        "node1",
+        {
+            "term": 2,
+            "leaderId": "leader",
+            "prevLogIndex": 1,
+            "prevLogTerm": 1,
+            "entries": [e2_new.to_dict(), e3_new.to_dict(), e4_new.to_dict()],
+            "leaderCommit": 1,
+        },
+    )
+
+    reply = await node.handle_append_entries(req_msg)
+    assert reply is not None
+    assert reply.payload["success"] is True
+    assert reply.payload["matchIndex"] == 4
+
+    # Verify memory log has 4 entries (+ sentinel)
+    assert len(node.log) == 5
+    assert [e.term for e in node.log[1:]] == [1, 2, 2, 2]
+
+    # Verify DISK WAL has all 4 entries persisted
+    disk_entries = WALStorage(tmp_path / "node1", "node1").load()
+    assert len(disk_entries) == 4
+    assert [e.index for e in disk_entries] == [1, 2, 3, 4]
+    assert [e.term for e in disk_entries] == [1, 2, 2, 2]
+
+
+@pytest.mark.asyncio
+async def test_stop_does_not_make_uncommitted_proposal_return_success(tmp_path: Path):
+    """Bug fix test: node.stop() must cause pending uncommitted propose() to return False."""
+    transport = DirectTransport("helsinki", ["tampere"], ClusterNetwork())
+    storage = MetadataStorage(tmp_path / "helsinki", "helsinki")
+    wal = WALStorage(tmp_path / "helsinki", "helsinki")
+    logger = setup_logger("test_stop_failure")
+
+    node = RaftNode(
+        node_id="helsinki",
+        peers=transport.peers,
+        transport=transport,
+        storage=storage,
+        wal=wal,
+        logger=logger,
+    )
+    node.role = Role.LEADER
+    node.current_term = 1
+    # tampere is offline in DirectTransport, so proposals cannot reach quorum
+
+    propose_task = asyncio.create_task(
+        node.propose({"type": "ASSIGN", "unit": "HEL-AMB-1"}, timeout=5.0)
+    )
+
+    # Let propose register event and start replication
+    await asyncio.sleep(0.02)
+    # Stop the node while proposal is pending
+    await node.stop()
+
+    success, index, hint = await propose_task
+    assert success is False
+

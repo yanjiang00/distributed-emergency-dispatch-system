@@ -74,6 +74,7 @@ class WALStorage:
         if not self.filepath.exists():
             return []
         entries: List[LogEntry] = []
+        has_corrupt_line = False
         try:
             with open(self.filepath, "r", encoding="utf-8") as f:
                 for line in f:
@@ -85,9 +86,16 @@ class WALStorage:
                         entries.append(LogEntry.from_dict(d))
                     except json.JSONDecodeError:
                         # Gracefully skip incomplete trailing line if crash occurred mid-write
+                        has_corrupt_line = True
                         continue
         except OSError:
             return []
+
+        # If a partial/corrupted trailing line was found, rewrite the WAL with clean valid entries
+        # so subsequent appends are not glued to corrupted trailing content.
+        if has_corrupt_line:
+            self.rewrite(entries)
+
         return entries
 
     def append(self, entries: List[LogEntry]) -> None:

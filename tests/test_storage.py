@@ -77,3 +77,30 @@ def test_wal_storage_handles_corrupted_trailing_line(tmp_path: Path):
     reloaded = wal.load()
     assert len(reloaded) == 1
     assert reloaded[0] == e1
+
+
+def test_wal_storage_partial_line_does_not_corrupt_subsequent_append(tmp_path: Path):
+    """Bug fix test: a partial trailing line must be cleared so the next append succeeds."""
+    wal = WALStorage(tmp_path, "helsinki")
+    e1 = LogEntry(index=1, term=1, command={"type": "NOOP"})
+    wal.append([e1])
+
+    # Simulate incomplete line written before crash
+    with open(wal.filepath, "a", encoding="utf-8") as f:
+        f.write('{"index": 2, "term": 1, "comma')  # partial write, no newline
+
+    # 1. First reload skips partial line and rewrites cleanly
+    loaded1 = wal.load()
+    assert len(loaded1) == 1
+    assert loaded1[0] == e1
+
+    # 2. Append new entry
+    e2 = LogEntry(index=2, term=2, command={"type": "ASSIGN", "unit": "HEL-AMB-1"})
+    wal.append([e2])
+
+    # 3. Reload again to verify both entries are valid and uncorrupted
+    loaded2 = WALStorage(tmp_path, "helsinki").load()
+    assert len(loaded2) == 2
+    assert loaded2[0] == e1
+    assert loaded2[1] == e2
+
