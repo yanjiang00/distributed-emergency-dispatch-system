@@ -1,0 +1,34 @@
+@import "tailwindcss";
+
+@layer base {
+  body {
+    font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    background-color: #09090b;
+    color: #f4f4f5;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  code, pre, .font-mono {
+    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+}
+
+/* Custom subtle carbon scrollbar for the Technical Event Log */
+.event-log-scroll::-webkit-scrollbar {
+  width: 10px;
+}
+
+.event-log-scroll::-webkit-scrollbar-track {
+  background: #0c0c0e;
+  border-left: 1px solid #27272a;
+}
+
+.event-log-scroll::-webkit-scrollbar-thumb {
+  background: #27272a;
+  border-radius: 2px;
+  border: 2px solid #0c0c0e;
+}
+
+.event-log-scroll::-webkit-scrollbar-thumb:hover {
+  background: #f97316;
+}
