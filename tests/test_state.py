@@ -81,11 +81,28 @@ def test_idle_time_tie_breaking_and_return_to_base_on_release():
     r3 = sm.apply(assign("r3", "INC-2", location="HEL", priority="low"))
     assert r3["unit_id"] == "HEL-AMB-2"
 
-    # Next one picks HEL-AMB-3 (idle_since=0), and only after that HEL-AMB-1
+    # Next one picks the remaining BLS HEL-AMB-1; the ALS HEL-AMB-3 is kept back
     r4 = sm.apply(assign("r4", "INC-3", location="HEL", priority="low"))
-    assert r4["unit_id"] == "HEL-AMB-3"
+    assert r4["unit_id"] == "HEL-AMB-1"
+    # Only the local ALS is left: it goes, rather than a BLS from another zone
     r5 = sm.apply(assign("r5", "INC-4", location="HEL", priority="low"))
-    assert r5["unit_id"] == "HEL-AMB-1"
+    assert r5["unit_id"] == "HEL-AMB-3"
+
+
+def test_low_priority_call_does_not_take_als_from_a_later_critical_call():
+    sm = StateMachine()
+    # The ALS serves a critical call and returns to base early
+    assert sm.apply(assign("r1", "INC-1", location="HEL", priority="high"))["unit_id"] == "HEL-AMB-3"
+    sm.apply(release("r2", "HEL-AMB-3"))
+    sm.apply(assign("r3", "INC-2", location="HEL", priority="low"))  # HEL-AMB-1
+    sm.apply(assign("r4", "INC-3", location="HEL", priority="low"))  # HEL-AMB-2
+    sm.apply(release("r5", "HEL-AMB-1"))
+    # HEL-AMB-3 (ALS) has been idle longer than HEL-AMB-1 (BLS), but the BLS takes the low call
+    assert sm.apply(assign("r6", "INC-4", location="HEL", priority="low"))["unit_id"] == "HEL-AMB-1"
+    # so the critical call still gets the local ALS instead of one from another zone
+    high = sm.apply(assign("r7", "INC-5", location="HEL", priority="high"))
+    assert high["unit_id"] == "HEL-AMB-3"
+    assert high["eta_minutes"] == compute_eta_minutes("HEL", "HEL")
 
 
 def test_release_returns_cross_zone_unit_to_base_and_rejects_invalid_transitions():
