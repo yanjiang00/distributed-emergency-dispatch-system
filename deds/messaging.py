@@ -51,6 +51,9 @@ class Transport:
         self.logger = logger
         self.timeout = timeout
         self.handlers: Dict[str, Handler] = {}
+        # other modules (client API, status) add their routes here before start()
+        self.app = web.Application()
+        self.app.router.add_post("/message", self._receive)
         self._session: Optional[aiohttp.ClientSession] = None
         self._runner: Optional[web.AppRunner] = None
 
@@ -61,9 +64,7 @@ class Transport:
         return Message(msg_type, self.node_id, dst, payload or {})
 
     async def start(self, host: str, port: int) -> None:
-        app = web.Application()
-        app.router.add_post("/message", self._receive)
-        self._runner = web.AppRunner(app, access_log=None)
+        self._runner = web.AppRunner(self.app, access_log=None)
         await self._runner.setup()
         await web.TCPSite(self._runner, host, port).start()
         self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=self.timeout))

@@ -5,9 +5,11 @@ import argparse
 import asyncio
 import json
 
+from deds.api import ClientAPI
 from deds.log import log_event, setup_logger
 from deds.messaging import Transport
 from deds.raft import RaftNode
+from deds.state import StateMachine
 from deds.storage import MetadataStorage
 
 
@@ -33,6 +35,7 @@ async def run(
     logger = setup_logger(node_id)
     storage = MetadataStorage(data_dir, node_id)
     transport = Transport(node_id, peers, logger)
+    state = StateMachine()
     raft = RaftNode(
         node_id=node_id,
         peers=peers,
@@ -41,7 +44,9 @@ async def run(
         logger=logger,
         election_timeout_range=(election_min, election_max),
         heartbeat_interval=heartbeat_interval,
+        apply_fn=state.apply,
     )
+    ClientAPI(raft, state, peers, logger).register(transport.app)
 
     await transport.start(bind, me["port"])
     log_event(logger, "node_started", port=me["port"])

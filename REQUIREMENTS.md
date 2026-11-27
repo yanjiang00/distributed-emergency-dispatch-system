@@ -1,6 +1,6 @@
 # Requirements and acceptance plan
 
-Status: planned; no implementation or VM experiment has been completed.
+Status: in progress (M0–M6 implemented in Python 3 with `asyncio`/`aiohttp`; M7–M11 and three-VM experiments pending).
 
 Source: supplied project description and student notes summarizing the assignment. The original teacher specification and current Moodle rubric have not been supplied; marks, submission formats, and deadlines remain unverified.
 
@@ -23,9 +23,21 @@ Source: supplied project description and student notes summarizing the assignmen
 
 ## Domain behaviour
 
-Commands: register a rescue unit, create an incident, assign a unit, and resolve an incident while releasing its assigned unit. Queries list incidents and units.
+Fleet: fixed 9-unit ambulance fleet across three base station zones (`HEL`, `TAM`, `TUR`), with three units per zone (`#1` and `#2` are `BLS`, `#3` is `ALS`).
 
-For the prototype, each incident has at most one active unit, and each unit has at most one active incident. Incidents follow OPEN → ASSIGNED → RESOLVED; units follow AVAILABLE → BUSY → AVAILABLE. Reject unknown IDs, duplicate entity creation, assignment to non-open incidents, unavailable units, and invalid completion transitions.
+Commands:
+- `ASSIGN`: takes `request_id`, `incident_id`, `location` (zone), `priority` (`low` | `medium` | `high`), and optional `required_capability` (`BLS` | `ALS`) and `incident_type`. Deterministically selects the best available unit, creates the incident, and assigns the unit in one atomic step.
+- `RELEASE`: takes `request_id` and `unit_id`. Resolves the unit's active incident, returns the unit to its base station zone, and updates its logical idle clock.
+- `NOOP`: leader barrier entry with no state-machine effect.
+
+Queries (`GET /state` and `GET /state?local=1`) return the fleet and incident records.
+
+Dispatch rules inside the deterministic state machine:
+- Capability matching: `high` priority or explicit `required_capability="ALS"` requires an `ALS` unit; `low`/`medium` priority without an `ALS` requirement may use either `ALS` or `BLS`.
+- Ranking order: lowest zone-to-zone ETA (computed purely from fixed zone distances and speed), then longest idle time (smallest logical clock `idle_since`), then ascending `unit_id`.
+- Unavailability: if no eligible unit is available, the command is rejected (`409`).
+
+For the prototype, each incident has at most one active unit, and each unit has at most one active incident. Incidents follow ASSIGNED → RESOLVED; units follow AVAILABLE → BUSY → AVAILABLE. Reject unknown zones/priorities/capabilities/unit IDs, duplicate incident IDs, unavailable eligible units, and invalid release transitions.
 
 Apply assignment validation and both state changes in one deterministic committed state-machine operation. An early leader check is only an optimization. Store request IDs, canonical command contents, and results as replicated state, including business rejections. All nodes must produce the same result when replaying the same log.
 
