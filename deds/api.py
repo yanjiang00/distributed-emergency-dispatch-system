@@ -1,13 +1,13 @@
 """Client API (M6): dispatch, release and state endpoints on every node.
 
-POST /dispatch {"request_id", "unit_id", "incident_id", "incident_type"?, "location"?}
+POST /dispatch {"request_id", "incident_id", "location", "priority", "required_capability"?, "incident_type"?}
 POST /release  {"request_id", "unit_id"}
 GET  /state            leader-confirmed read of fleet and incidents
 GET  /state?local=1    this node's applied state, may lag behind the leader
 
 Responses:
-  200 {"ok": true, ...}              committed and applied
-  409 {"ok": false, "error"}         committed but rejected by the state machine
+  200 {"ok": true, "unit_id"?, "eta_minutes"?, "reason"?, "index"}   committed and applied
+  409 {"ok": false, "error", "index"}                                committed but rejected by the state machine
   307 Location: <leader URL>         this node is a follower; resend there
   503 {"ok": false, "error"}         no leader known (e.g. during an election); retry later
   504 {"ok": false, "error"}         not committed in time (e.g. no majority); outcome unknown,
@@ -25,7 +25,10 @@ from deds.log import log_event
 from deds.raft import RaftNode
 from deds.state import StateMachine
 
-DISPATCH_FIELDS = (("request_id", "unit_id", "incident_id"), ("incident_type", "location"))
+DISPATCH_FIELDS = (
+    ("request_id", "incident_id", "location", "priority"),
+    ("required_capability", "incident_type"),
+)
 RELEASE_FIELDS = (("request_id", "unit_id"), ())
 
 

@@ -4,9 +4,9 @@ A distributed systems prototype in which regional dispatch centres share a repli
 
 ## Project status
 
-Repository initialized with the project specification. The prototype is not implemented yet. Programming language, Raft library, and VM platform remain to be selected.
+Implemented in Python 3 (`asyncio` + `aiohttp`) through M6: messaging and structured JSON-lines logging (M1), Raft leader election (M2), log replication (M3), disk WAL persistence and recovery (M4), deterministic dispatch state machine with automatic unit selection (M5), and the client HTTP API (M6). Status/event streaming (M7), fault injection (M8), larger cluster scaling (M9), and final VM benchmarks (M10–M11) are in progress.
 
-See [REQUIREMENTS.md](REQUIREMENTS.md) for the complete requirement matrix, acceptance evidence, implementation order, performance experiments, and course deliverables derived from the supplied notes.
+See [REQUIREMENTS.md](REQUIREMENTS.md) for the complete requirement matrix, acceptance evidence, implementation order, performance experiments, and course deliverables.
 
 ## Objective
 
@@ -72,10 +72,10 @@ Send requests to any node; followers answer `307` with the leader's URL (`curl -
 
 ```sh
 curl -L -H 'Content-Type: application/json' localhost:8001/dispatch \
-  -d '{"request_id":"r1","unit_id":"HEL-AMB-1","incident_id":"INC-1","incident_type":"Fall","location":"Kallio"}'
-curl -L -H 'Content-Type: application/json' localhost:8001/release -d '{"request_id":"r2","unit_id":"HEL-AMB-1"}'
+  -d '{"request_id":"r1","incident_id":"INC-1","location":"HEL","priority":"high","incident_type":"Cardiac arrest"}'
+curl -L -H 'Content-Type: application/json' localhost:8001/release -d '{"request_id":"r2","unit_id":"HEL-AMB-3"}'
 curl -L localhost:8001/state            # leader-confirmed read
 curl localhost:8002/state?local=1       # this node's state, may lag
 ```
 
-The fleet is fixed at 9 ambulances (`HEL-AMB-1` to `TUR-AMB-3`). Status codes: `200` applied, `409` rejected (for example, unit already assigned), `503` no leader known, `504` outcome unknown (retry with the same `request_id`), `400` malformed request. See `deds/api.py` and `deds/state.py`.
+The fleet is fixed at 9 ambulances across 3 base station zones (`HEL`, `TAM`, `TUR`, 3 units per zone, `#3` is `ALS` and `#1`/`#2` are `BLS`). `POST /dispatch` automatically selects the best available unit inside the deterministic state machine: `high` priority (or optional `"required_capability": "ALS"`) requires an `ALS` unit, while `low`/`medium` can use `ALS` or `BLS`; eligible units are ranked by pure-math zone ETA, then longest idle time (logical clock), then `unit_id`. If no eligible unit is available, the request is rejected (`409`). `POST /release` resolves the incident and returns the unit to its base zone. Status codes: `200` applied (includes chosen `unit_id`, `eta_minutes`, and `reason`), `409` rejected, `503` no leader known, `504` outcome unknown (retry with the same `request_id`), `400` malformed request. See `deds/api.py` and `deds/state.py`.
