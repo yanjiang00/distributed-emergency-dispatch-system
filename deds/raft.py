@@ -15,6 +15,7 @@ import asyncio
 from enum import Enum
 import logging
 import random
+import time
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from deds.log import log_event
@@ -78,6 +79,8 @@ class RaftNode:
         self._election_timer_task: Optional[asyncio.Task] = None
         self._heartbeat_task: Optional[asyncio.Task] = None
         self._commit_events: Dict[int, asyncio.Event] = {}
+        # time.monotonic() when the election timer fires; shown by GET /status (M7)
+        self.election_deadline: Optional[float] = None
 
     @property
     def total_nodes(self) -> int:
@@ -137,6 +140,7 @@ class RaftNode:
             self._election_timer_task.cancel()
 
         timeout = random.uniform(*self.election_timeout_range)
+        self.election_deadline = time.monotonic() + timeout
         self._election_timer_task = asyncio.create_task(self._election_timer_loop(timeout))
 
     async def _election_timer_loop(self, timeout: float) -> None:
