@@ -19,8 +19,10 @@ Dispatch rules:
   - Zones: HEL, TAM, TUR (3 units per base zone; #3 is ALS, #1/#2 are BLS).
   - Capability: high priority or required_capability="ALS" requires an ALS unit;
     low/medium priority without ALS requirement can use either ALS or BLS.
-  - Ranking: lowest ETA (pure zone distance / fixed speed), then longest idle
-    time (smallest idle_since), then unit_id ascending.
+  - Ranking: lowest ETA (pure zone distance / fixed speed), then BLS before ALS
+    when the call does not need ALS (keeps scarce ALS units free for critical
+    calls without making any patient wait longer), then longest idle time
+    (smallest idle_since), then unit_id ascending.
   - If no eligible unit is available, the request is rejected.
 
 Results are {"ok": True, ...} or {"ok": False, "error": "..."}. Each request_id
@@ -148,7 +150,10 @@ class StateMachine:
             if not _unit_matches_capability(unit["type"], needed_cap):
                 continue
             eta = compute_eta_minutes(unit["zone"], zone)
-            candidates.append((eta, unit["idle_since"], uid))
+            # Sending ALS to a call that does not need it ties up a scarce unit;
+            # placed after ETA so no patient waits longer just to save an ALS unit
+            wastes_als = unit["type"] == "ALS" and needed_cap != "ALS"
+            candidates.append((eta, wastes_als, unit["idle_since"], uid))
 
         if not candidates:
             return {
@@ -156,7 +161,7 @@ class StateMachine:
                 "error": f"no available unit matching priority={priority} capability={needed_cap} for zone {zone}",
             }
 
-        eta, idle_since, chosen_id = min(candidates)
+        eta, _, idle_since, chosen_id = min(candidates)
         unit = self.units[chosen_id]
         reason = (
             f"selected {chosen_id} ({unit['type']}, from {unit['zone']}, "

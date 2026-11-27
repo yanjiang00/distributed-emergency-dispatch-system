@@ -34,7 +34,7 @@ Queries (`GET /state` and `GET /state?local=1`) return the fleet and incident re
 
 Dispatch rules inside the deterministic state machine:
 - Capability matching: `high` priority or explicit `required_capability="ALS"` requires an `ALS` unit; `low`/`medium` priority without an `ALS` requirement may use either `ALS` or `BLS`.
-- Ranking order: lowest zone-to-zone ETA (computed purely from fixed zone distances and speed), then longest idle time (smallest logical clock `idle_since`), then ascending `unit_id`.
+- Ranking order: lowest zone-to-zone ETA (computed purely from fixed zone distances and speed), then `BLS` before `ALS` when the call does not need `ALS` (keeps scarce `ALS` units free for critical calls without delaying anyone), then longest idle time (smallest logical clock `idle_since`), then ascending `unit_id`.
 - Unavailability: if no eligible unit is available, the command is rejected (`409`).
 
 For the prototype, each incident has at most one active unit, and each unit has at most one active incident. Incidents follow ASSIGNED → RESOLVED; units follow AVAILABLE → BUSY → AVAILABLE. Reject unknown zones/priorities/capabilities/unit IDs, duplicate incident IDs, unavailable eligible units, and invalid release transitions.
