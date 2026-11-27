@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from dataclasses import dataclass, field
-from typing import Awaitable, Callable, Dict, Optional
+from typing import Awaitable, Callable, Dict, Optional, Set
 
 import aiohttp
 from aiohttp import web
@@ -54,6 +55,12 @@ class Transport:
         # other modules (client API, status) add their routes here before start()
         self.app = web.Application()
         self.app.router.add_post("/message", self._receive)
+        # fault injection (M8), changed by the /admin endpoints
+        self.crashed = False
+        self.blocked_peers: Set[str] = set()
+        self.delay = 0.0  # seconds added before every outgoing message
+        # peer ID -> time.monotonic() of the last reply from it, shown by GET /status
+        self.last_reply: Dict[str, float] = {}
         self._session: Optional[aiohttp.ClientSession] = None
         self._runner: Optional[web.AppRunner] = None
 
@@ -81,6 +88,12 @@ class Transport:
         url = self.peers.get(msg.dst)
         if url is None:
             raise ValueError(f"unknown peer '{msg.dst}'")
+        # A blocked link behaves like a lost message: the caller sees the same None as on a timeout
+        if self.crashed or msg.dst in self.blocked_peers:
+            log_event(self.logger, "msg_dropped", type=msg.type, to=msg.dst)
+            return None
+        if self.delay > 0:
+            await asyncio.sleep(self.delay)
         log_event(self.logger, "msg_sent", type=msg.type, to=msg.dst)
         try:
             async with self._session.post(f"{url}/message", json=msg.to_dict()) as resp:
@@ -95,6 +108,7 @@ class Transport:
             log_event(self.logger, "msg_failed", logging.WARNING, type=msg.type, to=msg.dst, error=str(e))
             return None
         log_event(self.logger, "reply_received", type=reply.type, **{"from": reply.src})
+        self.last_reply[msg.dst] = time.monotonic()
         return reply
 
     async def _receive(self, request: web.Request) -> web.Response:
@@ -108,6 +122,10 @@ class Transport:
             error = f"bad addressing: from={msg.src} to={msg.dst}"
             log_event(self.logger, "msg_rejected", logging.WARNING, type=msg.type, error=error)
             return web.json_response({"error": error}, status=400)
+        # Also refuse incoming messages, so blocking a link on one node cuts both directions
+        if self.crashed or msg.src in self.blocked_peers:
+            log_event(self.logger, "msg_dropped", type=msg.type, **{"from": msg.src})
+            return web.json_response({"error": "link blocked by fault injection"}, status=503)
         handler = self.handlers.get(msg.type)
         if handler is None:
             log_event(self.logger, "msg_rejected", logging.WARNING, type=msg.type, error="no handler")

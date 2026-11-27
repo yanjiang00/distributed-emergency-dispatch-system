@@ -4,7 +4,7 @@ A distributed systems prototype in which regional dispatch centres share a repli
 
 ## Project status
 
-Implemented in Python 3 (`asyncio` + `aiohttp`) through M6: messaging and structured JSON-lines logging (M1), Raft leader election (M2), log replication (M3), disk WAL persistence and recovery (M4), deterministic dispatch state machine with automatic unit selection (M5), and the client HTTP API (M6). Status/event streaming (M7), fault injection (M8), larger cluster scaling (M9), and final VM benchmarks (M10–M11) are in progress.
+Implemented in Python 3 (`asyncio` + `aiohttp`) through M8: messaging and structured JSON-lines logging (M1), Raft leader election (M2), log replication (M3), disk WAL persistence and recovery (M4), deterministic dispatch state machine with automatic unit selection (M5), the client HTTP API (M6), per-node status and event stream (M7), and fault injection with demo scenarios A to E (M8). Larger cluster scaling (M9), automated fault testing (M10) and VM benchmarks (M11) are in progress.
 
 See [REQUIREMENTS.md](REQUIREMENTS.md) for the complete requirement matrix, acceptance evidence, implementation order, performance experiments, and course deliverables.
 
@@ -79,3 +79,48 @@ curl localhost:8002/state?local=1       # this node's state, may lag
 ```
 
 The fleet is fixed at 9 ambulances across 3 base station zones (`HEL`, `TAM`, `TUR`, 3 units per zone, `#3` is `ALS` and `#1`/`#2` are `BLS`). `POST /dispatch` automatically selects the best available unit inside the deterministic state machine: `high` priority (or optional `"required_capability": "ALS"`) requires an `ALS` unit, while `low`/`medium` can use `ALS` or `BLS`; eligible units are ranked by pure-math zone ETA, then `BLS` before `ALS` for calls that do not need `ALS`, then longest idle time (logical clock), then `unit_id`. If no eligible unit is available, the request is rejected (`409`). `POST /release` resolves the incident and returns the unit to its base zone. Status codes: `200` applied (includes chosen `unit_id`, `eta_minutes`, and `reason`), `409` rejected, `503` no leader known, `504` outcome unknown (retry with the same `request_id`), `400` malformed request. See `deds/api.py` and `deds/state.py`.
+
+### Status and event stream (M7)
+
+Every node reports its own state, so the console (or `curl`) can watch all three nodes at once. All responses carry CORS headers, so the browser console can call the nodes directly.
+
+```sh
+curl localhost:8001/status              # role, term, voted_for, leader_id, commit_index, last_applied,
+                                        # last_log_index, election_timer, peer links, last 20 log entries,
+                                        # units and incidents
+curl "localhost:8001/events?since=0"    # recent events with a sequence number
+curl "localhost:8001/events?since=42"   # only events newer than seq 42 (poll with the last_seq you got)
+```
+
+`election_timer` is the number of seconds before a follower starts an election (`null` on the leader). `peers` shows for each peer whether the link is blocked and how many seconds ago it last replied. The event buffer keeps the latest 200 events; per-message heartbeat events (`msg_sent`, `msg_received`, `reply_received`) are left out of the buffer but are still written to `logs/<node>.jsonl`. JSON field names use `snake_case`, like the client API. See `deds/status.py`.
+
+### Fault injection (M8)
+
+```sh
+curl -X POST localhost:8001/admin/crash     # stop Raft, drop all peer messages and client requests
+curl -X POST localhost:8001/admin/restart   # rebuild Raft and the state machine from disk and rejoin
+curl -X POST localhost:8001/admin/link  -H 'Content-Type: application/json' -d '{"peer":"tampere","blocked":true}'
+curl -X POST localhost:8001/admin/delay -H 'Content-Type: application/json' -d '{"ms":200}'
+```
+
+A crash is simulated inside the process: the HTTP server keeps running so `/status`, `/events` and `/admin/*` still answer, but everything in memory is discarded and a restart reloads term, vote and log from disk, then re-applies committed entries. Blocking a link on one node cuts it in both directions. While crashed, `/status` reports `"crashed": true` and still shows the last role, so check `crashed` first. See `deds/admin.py`.
+
+### Demo scenarios
+
+With the cluster running (`uv run python scripts/run_local_cluster.py`, or one node per VM), run:
+
+```sh
+uv run python scripts/demo_scenarios.py status   # table of all nodes
+uv run python scripts/demo_scenarios.py all      # scenarios A to E, press Enter between them
+uv run python scripts/demo_scenarios.py B        # or one scenario at a time
+```
+
+| Scenario | What happens | What to look for |
+|---|---|---|
+| A. Race | the Tampere and Turku ALS units are sent out first; then two dispatchers on different nodes send a high-priority Helsinki call at the same moment, so both need the same ambulance (`HEL-AMB-3`) | exactly one call gets `HEL-AMB-3`, the other is rejected, same fleet table on every node |
+| B. Leader crash | `/admin/crash` on the leader | new leader with a higher term; dispatching continues |
+| C. Restart | `/admin/restart` on the crashed node | it reloads from disk and catches up to the leader's commit index |
+| D. Partition | the leader's links to both followers are blocked | majority side elects a new leader and commits; the old leader answers `504` |
+| E. Heal | links restored | old leader steps down, its uncommitted entry is dropped, commit indexes match |
+
+Add `--config config.vm.json` when the nodes run on the three VMs. `reset` releases all busy units.

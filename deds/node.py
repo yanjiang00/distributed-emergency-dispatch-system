@@ -4,12 +4,16 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
+from typing import Dict, Tuple
 
+from deds.admin import AdminAPI
 from deds.api import ClientAPI
-from deds.log import log_event, setup_logger
+from deds.log import EventBuffer, log_event, setup_logger
 from deds.messaging import Transport
 from deds.raft import RaftNode
 from deds.state import StateMachine
+from deds.status import StatusAPI
 from deds.storage import MetadataStorage
 
 
@@ -20,6 +24,52 @@ def load_config(path: str, node_id: str):
         raise SystemExit(f"node '{node_id}' not in {path}; known: {sorted(nodes)}")
     peers = {nid: f"http://{n['host']}:{n['port']}" for nid, n in nodes.items() if nid != node_id}
     return nodes[node_id], peers
+
+
+def build_node(
+    node_id: str,
+    peers: Dict[str, str],
+    logger: logging.Logger,
+    data_dir: str = "data",
+    election_timeout_range: Tuple[float, float] = (1.5, 3.0),
+    heartbeat_interval: float = 0.5,
+    message_timeout: float = 1.0,
+) -> Tuple[Transport, StatusAPI]:
+    """Create all parts of one node and register their HTTP routes (nothing is started yet).
+
+    Returns the transport and the StatusAPI; status_api.raft is always the current RaftNode,
+    also after an /admin/restart has replaced it.
+    """
+    events = EventBuffer()
+    logger.addHandler(events)
+    transport = Transport(node_id, peers, logger, timeout=message_timeout)
+
+    def make_node() -> Tuple[RaftNode, StateMachine]:
+        # Used at startup and again by /admin/restart: everything is loaded from disk
+        state = StateMachine()
+        raft = RaftNode(
+            node_id=node_id,
+            peers=peers,
+            transport=transport,
+            storage=MetadataStorage(data_dir, node_id),
+            logger=logger,
+            election_timeout_range=election_timeout_range,
+            heartbeat_interval=heartbeat_interval,
+            apply_fn=state.apply,
+        )
+        return raft, state
+
+    raft, state = make_node()
+    client_api = ClientAPI(raft, state, peers, logger)
+    status_api = StatusAPI(raft, state, transport, events)
+    admin_api = AdminAPI(transport, make_node, [client_api, status_api], logger)
+
+    # Register StatusAPI before AdminAPI: its CORS middleware must wrap the crash check,
+    # so even the "node is crashed" errors reach the browser console
+    client_api.register(transport.app)
+    status_api.register(transport.app)
+    admin_api.register(transport.app)
+    return transport, status_api
 
 
 async def run(
@@ -33,30 +83,24 @@ async def run(
 ) -> None:
     me, peers = load_config(config_path, node_id)
     logger = setup_logger(node_id)
-    storage = MetadataStorage(data_dir, node_id)
-    transport = Transport(node_id, peers, logger)
-    state = StateMachine()
-    raft = RaftNode(
-        node_id=node_id,
-        peers=peers,
-        transport=transport,
-        storage=storage,
-        logger=logger,
+    transport, status_api = build_node(
+        node_id,
+        peers,
+        logger,
+        data_dir=data_dir,
         election_timeout_range=(election_min, election_max),
         heartbeat_interval=heartbeat_interval,
-        apply_fn=state.apply,
     )
-    ClientAPI(raft, state, peers, logger).register(transport.app)
 
     await transport.start(bind, me["port"])
     log_event(logger, "node_started", port=me["port"])
-    await raft.start()
+    await status_api.raft.start()
 
     try:
         while True:
             await asyncio.sleep(1.0)
     finally:
-        await raft.stop()
+        await status_api.raft.stop()
         await transport.close()
 
 
