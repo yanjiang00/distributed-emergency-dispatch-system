@@ -12,3 +12,4 @@ data/
 
 .venv/
 logs/
+frontend/node_modules/

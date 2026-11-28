@@ -32,6 +32,9 @@ class StatusAPI:
         app.middlewares.append(cors_middleware)
 
     async def get_status(self, request: web.Request) -> web.Response:
+        return web.json_response(self.snapshot())
+
+    def snapshot(self) -> dict:
         raft = self.raft
         now = time.monotonic()
 
@@ -49,8 +52,9 @@ class StatusAPI:
             }
 
         log_tail = [entry.to_dict() for entry in raft.log[-LOG_TAIL:] if entry.index > 0]
+        is_leader = raft.role == Role.LEADER
 
-        return web.json_response({
+        return {
             "node_id": raft.node_id,
             "crashed": self.transport.crashed,
             "role": raft.role.value,
@@ -60,12 +64,20 @@ class StatusAPI:
             "commit_index": raft.commit_index,
             "last_applied": raft.last_applied,
             "last_log_index": raft.last_log_index,
+            "last_log_term": raft.last_log_term,
+            "total_nodes": raft.total_nodes,
+            "quorum_size": raft.majority,
+            "heartbeat_ms": int(round(raft.heartbeat_interval * 1000)),
+            "election_timeout_range": [raft.election_timeout_range[0], raft.election_timeout_range[1]],
             "election_timer": election_timer,
             "delay_ms": int(self.transport.delay * 1000),
+            "next_index": dict(raft.next_index) if is_leader else {},
+            "match_index": dict(raft.match_index) if is_leader else {},
+            "votes_received": sorted(raft.votes_received),
             "peers": peers,
             "log": log_tail,
             **self.state.snapshot(),
-        })
+        }
 
     async def get_events(self, request: web.Request) -> web.Response:
         try:
@@ -83,6 +95,7 @@ def add_cors_headers(headers) -> None:
     headers["Access-Control-Allow-Origin"] = "*"
     headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
     headers["Access-Control-Allow-Headers"] = "Content-Type"
+    headers["Access-Control-Expose-Headers"] = "Location"
 
 
 @web.middleware

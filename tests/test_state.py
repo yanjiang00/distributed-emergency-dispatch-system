@@ -172,3 +172,63 @@ def test_replay_is_deterministic():
     a, b = StateMachine(), StateMachine()
     assert [a.apply(c) for c in log] == [b.apply(c) for c in log]
     assert a.snapshot() == b.snapshot() and a.requests == b.requests
+
+
+def test_reset_clears_incidents_units_and_request_ids_and_allows_reuse():
+    sm = StateMachine()
+    r1 = sm.apply(assign("r1", "INC-1", location="HEL", priority="low"))
+    r2 = sm.apply(assign("r2", "INC-2", location="TAM", priority="high"))
+    assert r1["ok"] is True and r2["ok"] is True
+    sm.apply(release("r3", r1["unit_id"]))
+
+    res = sm.apply({"type": "RESET", "request_id": "rst-1"})
+    assert res == {
+        "ok": True,
+        "reset": True,
+        "cleared_incidents": 2,
+        "released_units": [r2["unit_id"]],
+    }
+    assert sm.incidents == {}
+    assert sm._step == 0
+    assert list(sm.requests.keys()) == ["rst-1"]
+    for uid, unit in sm.units.items():
+        assert unit["status"] == "AVAILABLE"
+        assert unit["zone"] == unit["base_zone"]
+        assert unit["incident"] is None
+        assert unit["idle_since"] == 0
+
+    # Old incident_id and old request_id can both be reused after RESET
+    reused = sm.apply(assign("r1", "INC-1", location="HEL", priority="low"))
+    assert reused["ok"] is True
+    assert reused["unit_id"] == "HEL-AMB-1"
+
+
+def test_reset_idempotency_and_request_id_conflict():
+    sm = StateMachine()
+    sm.apply(assign("r1", "INC-1", location="TUR", priority="low"))
+    first_reset = sm.apply({"type": "RESET", "request_id": "rst-1"})
+    assert first_reset == {
+        "ok": True,
+        "reset": True,
+        "cleared_incidents": 1,
+        "released_units": ["TUR-AMB-1"],
+    }
+
+    # New dispatch after reset
+    after = sm.apply(assign("r2", "INC-2", location="HEL", priority="low"))
+    assert after["ok"] is True
+
+    # Replaying the exact same RESET request_id returns stored result without re-resetting
+    replay = sm.apply({"type": "RESET", "request_id": "rst-1"})
+    assert replay == first_reset
+    assert "INC-2" in sm.incidents
+    assert sm.units[after["unit_id"]]["status"] == "BUSY"
+
+    # Reusing the RESET request_id with a different command returns a conflict error
+    conflict = sm.apply(assign("rst-1", "INC-3", location="HEL", priority="low"))
+    assert conflict["ok"] is False
+    assert "already used" in conflict["error"]
+    assert "INC-3" not in sm.incidents
+
+    # RESET without request_id is rejected
+    assert sm.apply({"type": "RESET"})["ok"] is False
