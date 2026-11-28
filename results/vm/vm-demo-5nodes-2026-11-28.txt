@@ -1,0 +1,78 @@
+A. Race: two dispatchers want the same ambulance at the same moment.
+   Exactly one succeeds, and every node shows the same result.
+    released 0 busy unit(s)
+    setup: high-priority call in TAM: ACCEPTED -> TAM-AMB-3 (eta 5.0 min)
+    setup: high-priority call in TUR: ACCEPTED -> TUR-AMB-3 (eta 5.0 min)
+    tampere is a follower -> redirected to http://svm-11.cs.helsinki.fi:8001/dispatch
+    dispatcher at tampere: 409 no available unit matching priority=high capability=ALS for zone HEL
+    dispatcher at helsinki: ACCEPTED -> HEL-AMB-3 (eta 5.0 min)
+    exactly one succeeded: True  (unit HEL-AMB-3)
+    all nodes show the same fleet table: True
+    node      role        term  leader     commit applied  busy units notes
+    helsinki  LEADER        33  helsinki        6       6  3          
+    tampere   FOLLOWER      33  helsinki        6       6  3          
+    turku     FOLLOWER      33  helsinki        6       6  3          
+    oulu      FOLLOWER      33  helsinki        6       6  3          
+    espoo     FOLLOWER      33  helsinki        6       6  3          
+
+--- press Enter for the next scenario ---
+B. Leader crash: the leader stops, the other two elect a new leader with a higher term.
+    node      role        term  leader     commit applied  busy units notes
+    helsinki  LEADER        33  helsinki        6       6  3          
+    tampere   FOLLOWER      33  helsinki        6       6  3          
+    turku     FOLLOWER      33  helsinki        6       6  3          
+    oulu      FOLLOWER      33  helsinki        6       6  3          
+    espoo     FOLLOWER      33  helsinki        6       6  3          
+    admin crash on helsinki: 200 {'ok': True, 'crashed': True}
+    new leader tampere, term 34 (was helsinki in term 33)
+    dispatch after failover: ACCEPTED -> TAM-AMB-1 (eta 5.0 min)
+    node      role        term  leader     commit applied  busy units notes
+    helsinki  LEADER        33  helsinki        6       6  3          CRASHED
+    tampere   LEADER        34  tampere         8       8  4          
+    turku     FOLLOWER      34  tampere         7       7  3          
+    oulu      FOLLOWER      34  tampere         7       7  3          
+    espoo     FOLLOWER      34  tampere         7       7  3          
+
+--- press Enter for the next scenario ---
+C. Restart: the crashed node reloads term, vote and log from disk and catches up.
+    admin restart on helsinki: 200 {'ok': True, 'crashed': False, 'term': 33}
+    leader commit index 8; restarted node(s) caught up
+    node      role        term  leader     commit applied  busy units notes
+    helsinki  FOLLOWER      34  tampere         8       8  4          
+    tampere   LEADER        34  tampere         8       8  4          
+    turku     FOLLOWER      34  tampere         8       8  4          
+    oulu      FOLLOWER      34  tampere         8       8  4          
+    espoo     FOLLOWER      34  tampere         8       8  4          
+
+--- press Enter for the next scenario ---
+D. Partition: the leader is cut off from both followers.
+   The majority side elects a new leader; the isolated old leader cannot commit.
+    admin link on tampere: 200 {'ok': True, 'blocked_peers': ['helsinki']}
+    admin link on tampere: 200 {'ok': True, 'blocked_peers': ['helsinki', 'turku']}
+    admin link on tampere: 200 {'ok': True, 'blocked_peers': ['helsinki', 'oulu', 'turku']}
+    admin link on tampere: 200 {'ok': True, 'blocked_peers': ['espoo', 'helsinki', 'oulu', 'turku']}
+    majority side elected espoo
+    dispatch on the majority side: ACCEPTED -> TUR-AMB-1 (eta 5.0 min)
+    dispatch on the isolated old leader tampere (waits for a majority that never answers)...
+    dispatch on the minority side: 504 not committed in time; outcome unknown, retry with the same request_id
+    node      role        term  leader     commit applied  busy units notes
+    helsinki  FOLLOWER      35  espoo          10      10  5          
+    tampere   LEADER        34  tampere         8       8  4          blocked: espoo,helsinki,oulu,turku
+    turku     FOLLOWER      35  espoo          10      10  5          
+    oulu      FOLLOWER      35  espoo          10      10  5          
+    espoo     LEADER        35  espoo          10      10  5          
+
+--- press Enter for the next scenario ---
+E. Heal: links are restored, the old leader sees the higher term and steps down,
+   its uncommitted entry is overwritten, and all logs converge.
+    admin link on tampere: 200 {'ok': True, 'blocked_peers': ['helsinki', 'oulu', 'turku']}
+    admin link on tampere: 200 {'ok': True, 'blocked_peers': ['oulu', 'turku']}
+    admin link on tampere: 200 {'ok': True, 'blocked_peers': ['turku']}
+    admin link on tampere: 200 {'ok': True, 'blocked_peers': []}
+    single leader espoo; uncommitted minority incidents in the state: none
+    node      role        term  leader     commit applied  busy units notes
+    helsinki  FOLLOWER      35  espoo          10      10  5          
+    tampere   FOLLOWER      35  espoo          10      10  5          
+    turku     FOLLOWER      35  espoo          10      10  5          
+    oulu      FOLLOWER      35  espoo          10      10  5          
+    espoo     LEADER        35  espoo          10      10  5          

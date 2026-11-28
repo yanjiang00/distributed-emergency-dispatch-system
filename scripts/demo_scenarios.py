@@ -176,7 +176,7 @@ def scenario_a():
 
 
 def scenario_b():
-    print("B. Leader crash: the leader stops, the other two elect a new leader with a higher term.")
+    print("B. Leader crash: the leader stops, the remaining nodes elect a new leader with a higher term.")
     old = wait_for_leader()
     old_term = status(old)["term"]
     print_table()
@@ -206,7 +206,7 @@ def scenario_c():
 
 
 def scenario_d():
-    print("D. Partition: the leader is cut off from both followers.")
+    print("D. Partition: the leader is cut off from all other nodes.")
     print("   The majority side elects a new leader; the isolated old leader cannot commit.")
     old = wait_for_leader()
     for peer in NODES:
