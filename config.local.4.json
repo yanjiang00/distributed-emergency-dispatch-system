@@ -1,0 +1,8 @@
+{
+  "nodes": {
+    "helsinki": {"host": "127.0.0.1", "port": 8001},
+    "tampere": {"host": "127.0.0.1", "port": 8002},
+    "turku": {"host": "127.0.0.1", "port": 8003},
+    "oulu": {"host": "127.0.0.1", "port": 8004}
+  }
+}

@@ -1,6 +1,6 @@
 # Requirements and acceptance plan
 
-Status: in progress (M0–M8 implemented in Python 3 with `asyncio`/`aiohttp`; M9–M11 and three-VM experiments pending).
+Status: in progress (M0–M9 implemented in Python 3 with `asyncio`/`aiohttp`; M10–M11 and three-VM experiments pending).
 
 Source: supplied project description and student notes summarizing the assignment. The original teacher specification and current Moodle rubric have not been supplied; marks, submission formats, and deadlines remain unverified.
 

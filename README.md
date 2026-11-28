@@ -4,7 +4,7 @@ A distributed systems prototype in which regional dispatch centres share a repli
 
 ## Project status
 
-Implemented in Python 3 (`asyncio` + `aiohttp`) through M8: messaging and structured JSON-lines logging (M1), Raft leader election (M2), log replication (M3), disk WAL persistence and recovery (M4), deterministic dispatch state machine with automatic unit selection (M5), the client HTTP API (M6), per-node status and event stream (M7), and fault injection with demo scenarios A to E (M8). Larger cluster scaling (M9), automated fault testing (M10) and VM benchmarks (M11) are in progress.
+Implemented in Python 3 (`asyncio` + `aiohttp`) through M9: messaging and structured JSON-lines logging (M1), Raft leader election (M2), log replication (M3), disk WAL persistence and recovery (M4), deterministic dispatch state machine with automatic unit selection (M5), the client HTTP API (M6), per-node status and event stream (M7), fault injection with demo scenarios A to E (M8), and cluster size scaling for 3, 4, and 5 nodes (M9). Automated fault testing (M10) and VM benchmarks (M11) are in progress.
 
 See [REQUIREMENTS.md](REQUIREMENTS.md) for the complete requirement matrix, acceptance evidence, implementation order, performance experiments, and course deliverables.
 
@@ -124,3 +124,27 @@ uv run python scripts/demo_scenarios.py B        # or one scenario at a time
 | E. Heal | links restored | old leader steps down, its uncommitted entry is dropped, commit indexes match |
 
 Add `--config config.vm.json` when the nodes run on the three VMs. `reset` releases all busy units.
+
+### Cluster sizes: 3, 4, and 5 nodes (M9)
+
+Majority quorum size (`(N // 2) + 1`) adapts automatically to the configured peer list:
+
+| Nodes (`N`) | Quorum | Tolerated failures | Local config | VM config |
+| --- | --- | --- | --- | --- |
+| 3 | 2 | 1 | `config.local.json` | `config.vm.json` |
+| 4 | 3 | 1 | `config.local.4.json` | `config.vm.4.json` |
+| 5 | 3 | 2 | `config.local.5.json` | `config.vm.5.json` |
+
+Run a 4-node or 5-node cluster locally:
+
+```sh
+uv run python scripts/run_local_cluster.py --config config.local.4.json
+uv run python scripts/run_local_cluster.py --config config.local.5.json
+uv run python scripts/demo_scenarios.py --config config.local.5.json status
+```
+
+On the three course VMs, `config.vm.4.json` adds `oulu` on `svm-11:8004`, and `config.vm.5.json` also adds `espoo` on `svm-11-2:8005`. Start each node with its matching config, for example:
+
+```sh
+uv run python -m deds.node --id oulu --config config.vm.5.json --data-dir data/oulu
+```
