@@ -15,6 +15,7 @@ Transport._receive), so a partition needs only one call per link.
 from __future__ import annotations
 
 import logging
+import uuid
 from typing import Callable, Tuple
 
 from aiohttp import web
@@ -47,12 +48,14 @@ class AdminAPI:
         self.apis = apis
         self.logger = logger
         self.raft = apis[0].raft
+        self.state = apis[0].state
 
     def register(self, app: web.Application) -> None:
         app.router.add_post("/admin/crash", self.crash)
         app.router.add_post("/admin/restart", self.restart)
         app.router.add_post("/admin/link", self.link)
         app.router.add_post("/admin/delay", self.delay)
+        app.router.add_post("/admin/reset_state", self.reset_state)
         app.middlewares.append(self.reject_while_crashed)
 
     @web.middleware
@@ -76,6 +79,7 @@ class AdminAPI:
         # starts empty and is rebuilt by re-applying entries as they become committed again
         raft, state = self.make_node()
         self.raft = raft
+        self.state = state
         for api in self.apis:
             api.raft = raft
             api.state = state
@@ -120,6 +124,47 @@ class AdminAPI:
         body = await read_body(request)
         status, payload = self.do_delay(body.get("ms"))
         return web.json_response(payload, status=status)
+
+    async def reset_state(self, request: web.Request) -> web.Response:
+        if self.transport.crashed:
+            return error_response(503, "node is crashed (fault injection)")
+
+        raw = await request.read()
+        if not raw.strip():
+            body = {}
+        else:
+            try:
+                body = await request.json()
+            except ValueError:
+                return error_response(400, "body must be JSON")
+            if not isinstance(body, dict):
+                return error_response(400, "body must be a JSON object")
+
+        req_id = body.get("request_id")
+        if req_id is None:
+            req_id = f"reset-{uuid.uuid4().hex}"
+        elif not isinstance(req_id, str) or not req_id:
+            return error_response(400, "field 'request_id' must be a non-empty string")
+
+        command = {"type": "RESET", "request_id": req_id}
+        ok, index, leader = await self.raft.propose(command)
+        if not ok:
+            if index == 0:
+                if leader in self.transport.peers:
+                    raise web.HTTPTemporaryRedirect(self.transport.peers[leader] + request.path_qs)
+                return error_response(503, "no leader known; retry later")
+            log_event(self.logger, "admin_reset_state_unknown", logging.WARNING, index=index)
+            return error_response(504, "not committed in time; outcome unknown, retry with the same request_id")
+
+        record = self.state.requests.get(req_id)
+        if record is None:
+            result = {"ok": True, "reset": True, "cleared_incidents": 0, "released_units": []}
+        elif record["command"] == command:
+            result = record["result"]
+        else:
+            result = {"ok": False, "error": f"request_id {req_id} was already used for a different command"}
+        log_event(self.logger, "admin_reset_state", request_id=req_id, index=index, result=result)
+        return web.json_response({**result, "index": index}, status=200 if result["ok"] else 409)
 
 
 async def read_body(request: web.Request) -> dict:

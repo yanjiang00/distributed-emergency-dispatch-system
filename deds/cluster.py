@@ -692,9 +692,9 @@ class ClusterAPI:
                 else:
                     errors.append(f"restart {nid}: {data.get('error', f'HTTP {status}')}")
 
-        # 4. Wait briefly (up to ~3s) for a single active leader
+        # 4. Wait up to 4.0s for a single active leader
         leader: Optional[str] = None
-        deadline = time.monotonic() + 3.0
+        deadline = time.monotonic() + 4.0
         while True:
             cur = await self._collect_cluster_status(request)
             if cur["leader_id"] is not None:
@@ -706,45 +706,49 @@ class ClusterAPI:
             await asyncio.sleep(0.15)
 
         if leader is None:
-            errors.append("no active leader available to release busy units")
+            errors.append("no active leader available to reset cluster state")
             return web.json_response({
                 "ok": False,
                 "restarted": restarted,
                 "healed": healed,
                 "delay_reset": delay_reset,
                 "released": released,
+                "cleared_incidents": 0,
+                "reset_index": None,
                 "errors": errors,
             })
 
-        # 5. Fetch leader-confirmed state and release all BUSY units
-        st_code, st_data, _ = await self._proxy_client_request(
-            method="GET",
-            path_qs="/state",
-            body=None,
+        # 5. Forward POST /admin/reset_state (auto-following 307) to commit Raft RESET
+        req_id = f"reset-{int(time.time() * 1000)}-{uuid.uuid4().hex[:8]}"
+        r_code, r_data, _ = await self._proxy_client_request(
+            method="POST",
+            path_qs="/admin/reset_state",
+            body={"request_id": req_id},
             target_node=leader,
             follow_redirects=True,
             request=request,
         )
-        if st_code != 200:
-            errors.append(f"state read failed: {st_data.get('error', f'HTTP {st_code}')}")
+        cleared_incidents = 0
+        reset_index: Optional[int] = None
+        if r_code == 200 and r_data.get("ok"):
+            released = list(r_data.get("released_units", []))
+            cleared_incidents = int(r_data.get("cleared_incidents", 0))
+            reset_index = r_data.get("index")
         else:
-            busy_units = [
-                uid for uid, info in st_data.get("units", {}).items() if info.get("status") == "BUSY"
-            ]
-            for uid in busy_units:
-                req_id = f"reset-{int(time.time() * 1000)}-{uid}-{uuid.uuid4().hex[:6]}"
-                r_code, r_data, _ = await self._proxy_client_request(
-                    method="POST",
-                    path_qs="/release",
-                    body={"request_id": req_id, "unit_id": uid},
-                    target_node=None,
-                    follow_redirects=True,
-                    request=request,
-                )
-                if r_code == 200 and r_data.get("ok"):
-                    released.append(uid)
-                else:
-                    errors.append(f"release {uid}: {r_data.get('error', f'HTTP {r_code}')}")
+            errors.append(f"reset_state: {r_data.get('error', f'HTTP {r_code}')}")
+
+        # 6. Wait briefly (up to ~1s) for all reachable active nodes to apply the RESET entry
+        if reset_index is not None:
+            apply_deadline = time.monotonic() + 1.0
+            while time.monotonic() < apply_deadline:
+                cur = await self._collect_cluster_status(request)
+                active = [
+                    e for e in cur["nodes"]
+                    if e["reachable"] and e["status"] and not e["status"].get("crashed")
+                ]
+                if active and all(e["status"].get("last_applied", 0) >= reset_index for e in active):
+                    break
+                await asyncio.sleep(0.05)
 
         return web.json_response({
             "ok": len(errors) == 0,
@@ -752,6 +756,8 @@ class ClusterAPI:
             "healed": healed,
             "delay_reset": delay_reset,
             "released": released,
+            "cleared_incidents": cleared_incidents,
+            "reset_index": reset_index,
             "errors": errors,
         })
 

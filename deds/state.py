@@ -12,6 +12,9 @@ Commands (the "command" field of a log entry):
   {"type": "RELEASE", "request_id", "unit_id"}
       Resolves the unit's incident, returns the unit to its base zone, and
       marks it available with the current logical clock as idle_since.
+  {"type": "RESET", "request_id"}
+      Resets all units to the fresh initial fleet, clears incidents and
+      prior request history, and resets the logical clock.
   {"type": "NOOP"}
       Written by a new leader; no effect.
 
@@ -74,19 +77,23 @@ def _unit_matches_capability(unit_capability: str, required: str) -> bool:
     return True
 
 
+def _initial_units() -> Dict[str, dict]:
+    return {
+        uid: {
+            "type": info["type"],
+            "base_zone": info["base_zone"],
+            "zone": info["base_zone"],
+            "status": AVAILABLE,
+            "incident": None,
+            "idle_since": 0,
+        }
+        for uid, info in FLEET.items()
+    }
+
+
 class StateMachine:
     def __init__(self) -> None:
-        self.units: Dict[str, dict] = {
-            uid: {
-                "type": info["type"],
-                "base_zone": info["base_zone"],
-                "zone": info["base_zone"],
-                "status": AVAILABLE,
-                "incident": None,
-                "idle_since": 0,
-            }
-            for uid, info in FLEET.items()
-        }
+        self.units: Dict[str, dict] = _initial_units()
         self.incidents: Dict[str, dict] = {}
         # shortcut: request records grow forever; prune or snapshot them once logs get long
         self.requests: Dict[str, dict] = {}
@@ -116,6 +123,9 @@ class StateMachine:
 
         if cmd_type == "RELEASE":
             return self._release(cmd)
+
+        if cmd_type == "RESET":
+            return self._reset()
 
         return {"ok": False, "error": f"unknown command type {cmd_type}"}
 
@@ -197,6 +207,20 @@ class StateMachine:
         unit["zone"] = unit["base_zone"]
         unit["idle_since"] = self._step
         return {"ok": True, "unit_id": unit_id, "returned_to": unit["base_zone"]}
+
+    def _reset(self) -> dict:
+        cleared_incidents = len(self.incidents)
+        released_units = [uid for uid, u in self.units.items() if u["status"] == BUSY]
+        self.units = _initial_units()
+        self.incidents = {}
+        self._step = 0
+        self.requests = {}
+        return {
+            "ok": True,
+            "reset": True,
+            "cleared_incidents": cleared_incidents,
+            "released_units": released_units,
+        }
 
     def snapshot(self) -> dict:
         return {"units": self.units, "incidents": self.incidents}

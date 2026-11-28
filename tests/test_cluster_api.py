@@ -404,7 +404,7 @@ async def test_cluster_delay_and_operational_reset(cluster):
     await post_json(session, f"{urls[leader]}/cluster/admin/{leader}/link", {"peer": other, "blocked": True})
     await post_json(session, f"{urls[leader]}/cluster/admin/{follower}/crash")
 
-    # Operational reset restores everything and releases busy units while keeping WAL
+    # Operational reset restores everything, clears incidents and releases busy units via Raft RESET
     rcode, rbody, _ = await post_json(session, f"{urls[leader]}/cluster/admin/reset")
     assert rcode == 200
     assert rbody["ok"] is True
@@ -412,6 +412,8 @@ async def test_cluster_delay_and_operational_reset(cluster):
     assert f"{leader}->{other}" in rbody["healed"]
     assert set(rbody["delay_reset"]) == set(urls)
     assert busy_uid in rbody["released"]
+    assert rbody["cleared_incidents"] == 1
+    assert isinstance(rbody["reset_index"], int) and rbody["reset_index"] > 0
     assert rbody["errors"] == []
 
     _, snap = await get_json(session, f"{urls[leader]}/cluster/status")
@@ -419,9 +421,87 @@ async def test_cluster_delay_and_operational_reset(cluster):
     assert all(not lnk["blocked"] for lnk in snap["links"])
     assert all(n["status"]["delay_ms"] == 0 for n in snap["nodes"])
     assert snap["nodes"][0]["status"]["last_log_index"] > 0  # WAL preserved
+    for n in snap["nodes"]:
+        assert n["status"]["incidents"] == {}
+        assert all(u["status"] == "AVAILABLE" for u in n["status"]["units"].values())
 
     _, st = await get_json(session, f"{urls[leader]}/cluster/state")
+    assert st["incidents"] == {}
     assert all(u["status"] == "AVAILABLE" for u in st["units"].values())
+
+
+async def test_global_reset_admin_route_and_wal_replay(cluster):
+    _, urls, leader, session, _ = cluster
+    follower = next(n for n in urls if n != leader)
+
+    # Direct /admin/reset_state on follower returns 307 to leader
+    async with session.post(f"{urls[follower]}/admin/reset_state", json={}, allow_redirects=False) as resp:
+        assert resp.status == 307
+        assert resp.headers["Location"] == f"{urls[leader]}/admin/reset_state"
+
+    # Dispatch two incidents (release one, keep one busy)
+    c1, d1, _ = await post_json(
+        session,
+        f"{urls[leader]}/cluster/dispatch",
+        {"request_id": "gr-1", "incident_id": "INC-GR-1", "location": "HEL", "priority": "low"},
+    )
+    c2, d2, _ = await post_json(
+        session,
+        f"{urls[leader]}/cluster/dispatch",
+        {"request_id": "gr-2", "incident_id": "INC-GR-2", "location": "TAM", "priority": "high"},
+    )
+    assert c1 == 200 and c2 == 200
+    crel, _, _ = await post_json(
+        session,
+        f"{urls[leader]}/cluster/release",
+        {"request_id": "gr-rel-1", "unit_id": d1["unit_id"]},
+    )
+    assert crel == 200
+
+    # Global reset via follower proxy clears incidents & busy units across all 3 nodes
+    rcode, rbody, _ = await post_json(session, f"{urls[follower]}/cluster/admin/reset")
+    assert rcode == 200
+    assert rbody["ok"] is True
+    assert rbody["cleared_incidents"] == 2
+    assert rbody["released"] == [d2["unit_id"]]
+    assert isinstance(rbody["reset_index"], int) and rbody["reset_index"] > 0
+    assert rbody["errors"] == []
+
+    _, snap = await get_json(session, f"{urls[leader]}/cluster/status")
+    for n in snap["nodes"]:
+        assert n["status"]["incidents"] == {}
+        assert all(
+            u["status"] == "AVAILABLE" and u["zone"] == u["base_zone"] and u["idle_since"] == 0
+            for u in n["status"]["units"].values()
+        )
+
+    # Crashed node rejects /admin/reset_state with 503
+    ccode, _, _ = await post_json(session, f"{urls[follower]}/cluster/admin/{follower}/crash")
+    assert ccode == 200
+    crashed_code, crashed_body, _ = await post_json(session, f"{urls[follower]}/admin/reset_state")
+    assert crashed_code == 503
+    assert crashed_body["ok"] is False
+
+    # Restart node and verify WAL replay preserves empty incidents and clean fleet
+    restart_code, _, _ = await post_json(session, f"{urls[leader]}/cluster/admin/{follower}/restart")
+    assert restart_code == 200
+
+    async def restarted_caught_up():
+        _, st = await get_json(session, f"{urls[follower]}/status")
+        return not st["crashed"] and st["last_applied"] >= rbody["reset_index"]
+
+    await wait_for(restarted_caught_up)
+    _, fstatus = await get_json(session, f"{urls[follower]}/status")
+    assert fstatus["incidents"] == {}
+    assert all(u["status"] == "AVAILABLE" for u in fstatus["units"].values())
+
+    # Old incident_id and request_id can be reused after reset
+    reuse_code, reuse_body, _ = await post_json(
+        session,
+        f"{urls[leader]}/cluster/dispatch",
+        {"request_id": "gr-1", "incident_id": "INC-GR-1", "location": "HEL", "priority": "low"},
+    )
+    assert reuse_code == 200 and reuse_body["ok"] is True
 
 
 async def test_unreachable_real_dead_peer_handling(cluster):

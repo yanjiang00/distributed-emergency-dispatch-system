@@ -10,8 +10,6 @@ import {
   Plus,
   MoreHorizontal,
   Check,
-  Clock,
-  AlertTriangle,
   Layers,
   Monitor,
   ClipboardList,
@@ -22,6 +20,8 @@ import {
   RefreshCw,
   WifiOff,
   ArrowRightLeft,
+  FlaskConical,
+  Loader2,
 } from 'lucide-react';
 import {
   ClusterGatewayClient,
@@ -43,6 +43,7 @@ type PriorityBadge = 'P1' | 'P2' | 'P3';
 type RequestStatus = 'Pending' | 'En Route' | 'Completed';
 type FleetStatus = 'Assigned' | 'Available';
 type RegionFilter = 'All Regions' | 'Helsinki (HEL)' | 'Tampere (TAM)' | 'Turku (TUR)';
+type ScenarioKey = 'A' | 'B' | 'C' | 'D' | 'E' | 'RESET';
 
 interface DispatchRequestRow {
   id: string;
@@ -252,6 +253,9 @@ function formatEventMessage(ev: ClusterEventItem): string {
   if (name === 'client_request') {
     const res = ev.result as Record<string, unknown> | undefined;
     if (res && res.ok) {
+      if (res.reset) {
+        return `applied ${idx}: cluster reset (cleared ${String(res.cleared_incidents ?? 0)} incidents)`;
+      }
       if (res.unit_id && res.returned_to) {
         return `applied ${idx}: released ${String(res.unit_id)} -> ${String(res.returned_to)}`;
       }
@@ -343,6 +347,53 @@ function QueueClusterIcon({ className = 'w-5 h-5' }: { className?: string }) {
   );
 }
 
+// Status shown as a small dot plus quiet text instead of a colored pill.
+type DotTone = 'red' | 'amber' | 'accent' | 'green' | 'neutral';
+const DOT_COLOR: Record<DotTone, string> = {
+  red: 'bg-[#e5484d]',
+  amber: 'bg-amber-400',
+  accent: 'bg-[#F97316]',
+  green: 'bg-[#4cc38a]',
+  neutral: 'bg-zinc-500',
+};
+
+const DOT_TEXT: Record<DotTone, string> = {
+  red: 'text-[#f48a8d]',
+  amber: 'text-[#f3c46f]',
+  accent: 'text-[#fdac6c]',
+  green: 'text-[#6fd6a1]',
+  neutral: 'text-zinc-400',
+};
+
+function StatusDot({ tone, children }: { tone: DotTone; children: React.ReactNode }) {
+  return (
+    <span className={`inline-flex items-center gap-2 text-[13px] whitespace-nowrap ${DOT_TEXT[tone]}`}>
+      <span className={`w-2 h-2 rounded-full shrink-0 ${DOT_COLOR[tone]}`} />
+      {children}
+    </span>
+  );
+}
+
+// Each Raft node keeps one identity color across the event log and server table.
+const NODE_COLORS = ['#7cb4f5', '#5fcfc0', '#c9a3f0', '#e8b86a', '#f08fb0'];
+const KNOWN_NODE_ORDER = ['helsinki', 'tampere', 'turku'];
+function nodeColor(id: string): string {
+  const key = id.toLowerCase();
+  const known = KNOWN_NODE_ORDER.indexOf(key);
+  if (known >= 0) return NODE_COLORS[known];
+  let h = 0;
+  for (const ch of key) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  return NODE_COLORS[h % NODE_COLORS.length];
+}
+
+function eventTone(message: string): DotTone {
+  const m = message.toLowerCase();
+  if (m.includes('rejected') || m.includes('crash') || m.includes('cut link') || m.includes('error')) return 'red';
+  if (m.includes('leader') || m.includes('election') || m.includes('vote') || m.includes('stepped down')) return 'accent';
+  if (m.includes('committed') || m.includes('applied') || m.includes('healed') || m.includes('restarted')) return 'green';
+  return 'neutral';
+}
+
 export default function App() {
   // Gateway client instance (persistent across renders)
   const gatewayRef = useRef<ClusterGatewayClient | null>(null);
@@ -374,6 +425,10 @@ export default function App() {
   // Header & Filter State
   const [selectedRegion, setSelectedRegion] = useState<RegionFilter>('All Regions');
   const [regionDropdownOpen, setRegionDropdownOpen] = useState(false);
+  const [scenariosDropdownOpen, setScenariosDropdownOpen] = useState(false);
+  const [runningScenario, setRunningScenario] = useState<ScenarioKey | null>(null);
+  const scenariosMenuRef = useRef<HTMLDivElement | null>(null);
+  const regionMenuRef = useRef<HTMLDivElement | null>(null);
   const [queueTab, setQueueTab] = useState<'All' | 'Pending' | 'In Progress' | 'Completed'>('All');
   const [queueSearch, setQueueSearch] = useState('');
   const [fleetSearch, setFleetSearch] = useState('');
@@ -382,6 +437,8 @@ export default function App() {
 
   // Pending 504 Retryable Dispatches (for idempotent retry with same request_id)
   const [pendingRetries, setPendingRetries] = useState<Record<string, PendingDispatchRetry>>({});
+  const pendingRetriesRef = useRef<Record<string, PendingDispatchRetry>>({});
+  pendingRetriesRef.current = pendingRetries;
 
   // Action busy flags
   const [dispatchSubmitting, setDispatchSubmitting] = useState(false);
@@ -412,6 +469,43 @@ export default function App() {
   const statusInFlightRef = useRef<boolean>(false);
   const eventsInFlightRef = useRef<boolean>(false);
   const incidentCounterRef = useRef<number>(1);
+  const resetEpochRef = useRef<number>(0);
+
+  // Close header dropdowns on outside click or Escape
+  useEffect(() => {
+    if (!scenariosDropdownOpen && !regionDropdownOpen) return;
+    const handleMouseDown = (event: MouseEvent) => {
+      const target = event.target as Node | null;
+      if (
+        scenariosDropdownOpen &&
+        scenariosMenuRef.current &&
+        target &&
+        !scenariosMenuRef.current.contains(target)
+      ) {
+        setScenariosDropdownOpen(false);
+      }
+      if (
+        regionDropdownOpen &&
+        regionMenuRef.current &&
+        target &&
+        !regionMenuRef.current.contains(target)
+      ) {
+        setRegionDropdownOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setScenariosDropdownOpen(false);
+        setRegionDropdownOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleMouseDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleMouseDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [scenariosDropdownOpen, regionDropdownOpen]);
 
   const pushToast = useCallback((toast: Omit<ToastItem, 'id'>, durationMs = 6000) => {
     const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -533,11 +627,15 @@ export default function App() {
   const pollEventsNow = useCallback(async () => {
     if (eventsInFlightRef.current || gatewayDisconnected) return;
     eventsInFlightRef.current = true;
+    const epoch = resetEpochRef.current;
     try {
       const res = await gateway.fetchEvents(cursorsRef.current, 2000);
       if (res.httpStatus === 200 && res.data) {
         if (res.data.cursors) {
           cursorsRef.current = { ...cursorsRef.current, ...res.data.cursors };
+        }
+        if (epoch !== resetEpochRef.current) {
+          return;
         }
         if (Array.isArray(res.data.events) && res.data.events.length > 0) {
           const fresh: EventLogEntry[] = [];
@@ -869,42 +967,54 @@ export default function App() {
 
   const clusterHealthBadge = useMemo(() => {
     if (gatewayDisconnected || !clusterStatus) {
-      return {
-        label: 'Cluster: Offline',
-        cls: 'bg-red-500/15 text-red-400 border border-red-500/30',
-      };
+      return { label: 'Offline', tone: 'red' as DotTone };
     }
     if (!clusterStatus.quorum_available || !clusterStatus.leader_id) {
       return {
-        label: clusterStatus.quorum_available ? 'Cluster: Electing' : 'Cluster: No Quorum',
-        cls: 'bg-red-500/15 text-red-400 border border-red-500/30',
+        label: clusterStatus.quorum_available ? 'Electing' : 'No quorum',
+        tone: 'red' as DotTone,
       };
     }
     const anyBlocked = clusterStatus.links.some((l) => l.blocked);
     if (clusterStatus.active_count < clusterStatus.cluster_size || anyBlocked) {
-      return {
-        label: 'Cluster: Degraded',
-        cls: 'bg-amber-500/15 text-amber-300 border border-amber-500/30',
-      };
+      return { label: 'Degraded', tone: 'amber' as DotTone };
     }
-    return {
-      label: 'Cluster: Healthy',
-      cls: 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30',
-    };
+    return { label: 'Healthy', tone: 'green' as DotTone };
   }, [clusterStatus, gatewayDisconnected]);
 
   // --- Helper: Generate Next Incident ID ---
 
+  const allocateIncidentId = useCallback(
+    (statusOverride?: ClusterStatusResponse | null, prefix = 'INC'): string => {
+      const status = statusOverride ?? clusterStatusRef.current;
+      const existing = new Set<string>(Object.keys(pendingRetriesRef.current));
+      if (status) {
+        for (const n of status.nodes) {
+          if (n.status?.incidents) {
+            for (const k of Object.keys(n.status.incidents)) existing.add(k);
+          }
+        }
+      }
+      if (prefix !== 'INC') {
+        let n = 1;
+        while (existing.has(`${prefix}-${String(n).padStart(3, '0')}`)) {
+          n += 1;
+        }
+        return `${prefix}-${String(n).padStart(3, '0')}`;
+      }
+      let n = Math.max(incidentCounterRef.current, 1);
+      while (existing.has(`INC-${String(n).padStart(3, '0')}`)) {
+        n += 1;
+      }
+      incidentCounterRef.current = n + 1;
+      return `INC-${String(n).padStart(3, '0')}`;
+    },
+    []
+  );
+
   const nextIncidentId = useCallback(() => {
-    const existing = new Set(Object.keys(authoritativeNode?.status?.incidents || {}));
-    for (const k of Object.keys(pendingRetries)) existing.add(k);
-    let n = Math.max(incidentCounterRef.current, existing.size + 1);
-    while (existing.has(`INC-${String(n).padStart(3, '0')}`)) {
-      n += 1;
-    }
-    incidentCounterRef.current = n + 1;
-    return `INC-${String(n).padStart(3, '0')}`;
-  }, [authoritativeNode, pendingRetries]);
+    return allocateIncidentId(undefined, 'INC');
+  }, [allocateIncidentId]);
 
   // --- Open New Dispatch Modal (optionally prefilled for a zone/capability) ---
 
@@ -1234,34 +1344,140 @@ export default function App() {
     }
   };
 
-  const handleResetCluster = async () => {
+  // --- Demo Scenario Execution Helpers (A–E + Global Reset) ---
+
+  const fetchFreshStatus = useCallback(async (): Promise<ClusterStatusResponse | null> => {
+    try {
+      const res = await gateway.fetchStatus(2500);
+      if (res.httpStatus === 200 && res.data && Array.isArray(res.data.nodes)) {
+        consecutiveFailuresRef.current = 0;
+        setClusterStatus(res.data);
+        setActiveOrigin(gateway.getActiveOrigin());
+        setKnownPeers(gateway.getKnownPeers());
+        setGatewayDisconnected(false);
+        syncVisualTimersFromStatus(res.data);
+        return res.data;
+      }
+    } catch {
+      // Fall through to failover probe
+    }
+    const failover = await gateway.probeAndFailover(1500);
+    if (failover) {
+      consecutiveFailuresRef.current = 0;
+      setClusterStatus(failover.status);
+      setActiveOrigin(failover.switchedTo);
+      setKnownPeers(gateway.getKnownPeers());
+      setGatewayDisconnected(false);
+      syncVisualTimersFromStatus(failover.status);
+      return failover.status;
+    }
+    return null;
+  }, [gateway, syncVisualTimersFromStatus]);
+
+  const pollClusterUntil = useCallback(
+    async (
+      predicate: (status: ClusterStatusResponse) => boolean,
+      timeoutMs = 12000,
+      intervalMs = 350
+    ): Promise<ClusterStatusResponse | null> => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const st = await fetchFreshStatus();
+        if (st && predicate(st)) {
+          return st;
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, intervalMs));
+      }
+      const last = await fetchFreshStatus();
+      return last && predicate(last) ? last : null;
+    },
+    [fetchFreshStatus]
+  );
+
+  const findActiveLeaderNode = (status: ClusterStatusResponse): ClusterNodeEntry | null => {
+    if (status.leader_id) {
+      const exact = status.nodes.find(
+        (n) =>
+          n.id === status.leader_id &&
+          n.reachable &&
+          n.status &&
+          !n.status.crashed &&
+          n.status.role === 'LEADER'
+      );
+      if (exact) return exact;
+    }
+    const leaders = status.nodes.filter(
+      (n) => n.reachable && n.status && !n.status.crashed && n.status.role === 'LEADER'
+    );
+    if (leaders.length === 0) return null;
+    leaders.sort((a, b) => (b.status?.term ?? 0) - (a.status?.term ?? 0));
+    return leaders[0];
+  };
+
+  const handleGlobalReset = useCallback(async () => {
+    if (runningScenario !== null || clusterActionBusy !== null) return;
+    setScenariosDropdownOpen(false);
+    setRunningScenario('RESET');
     setClusterActionBusy('reset');
+    pushToast(
+      {
+        tone: 'info',
+        title: 'Global Reset · Running',
+        detail: 'Healing links, restarting crashed nodes, clearing Request Queue & releasing fleet…',
+      },
+      3500
+    );
     try {
       const res = await gateway.postResetCluster();
+      if (res.failedOverFrom) {
+        setActiveOrigin(res.origin);
+      }
       if (res.httpStatus === 200) {
         const d = res.data;
-        const parts: string[] = [];
-        if (d.restarted?.length) parts.push(`restarted ${d.restarted.length}`);
-        if (d.healed?.length) parts.push(`healed ${d.healed.length} link(s)`);
-        if (d.released?.length) parts.push(`released ${d.released.length} unit(s)`);
+        // Clear local UI state immediately
+        resetEpochRef.current += 1;
         setPendingRetries({});
+        incidentCounterRef.current = 1;
+        setEventLog([]);
+
+        // Sync event cursors to current latest so old pre-reset logs don't reappear
+        try {
+          const evRes = await gateway.fetchEvents(cursorsRef.current, 2000);
+          if (evRes.httpStatus === 200 && evRes.data) {
+            if (evRes.data.cursors) {
+              cursorsRef.current = { ...cursorsRef.current, ...evRes.data.cursors };
+            }
+            if (Array.isArray(evRes.data.events)) {
+              for (const ev of evRes.data.events) {
+                seenEventKeysRef.current.add(`${ev.node}:${ev.seq}:${ev.ts}`);
+              }
+            }
+          }
+        } catch {
+          // Ignore transient cursor sync errors
+        }
+        setEventLog([]);
+
+        // Refresh cluster status immediately
+        await fetchFreshStatus();
+
+        const releasedCount = d.released?.length ?? 0;
+        const clearedCount = d.cleared_incidents ?? 0;
         pushToast({
           tone: d.ok ? 'success' : 'warning',
-          title: d.ok ? 'Cluster Reset Complete' : 'Cluster Reset Completed with Warnings',
+          title: d.ok ? 'Global Reset Complete' : 'Global Reset Completed with Warnings',
           detail:
             d.errors?.length > 0
               ? d.errors.join('; ')
-              : parts.length > 0
-              ? parts.join(' · ')
-              : 'All nodes healthy, links open, units available.',
+              : `Cluster & Request Queue cleared (released ${releasedCount} ${
+                  releasedCount === 1 ? 'unit' : 'units'
+                }, cleared ${clearedCount} ${clearedCount === 1 ? 'incident' : 'incidents'})`,
         });
-        pollStatusNow();
-        pollEventsNow();
       } else {
         pushToast({
           tone: 'error',
           title: `Reset Failed (HTTP ${res.httpStatus})`,
-          detail: 'Could not reset cluster.',
+          detail: res.data?.errors?.join('; ') || 'Could not reset cluster.',
         });
       }
     } catch (err) {
@@ -1272,8 +1488,531 @@ export default function App() {
       });
     } finally {
       setClusterActionBusy(null);
+      setRunningScenario(null);
     }
-  };
+  }, [clusterActionBusy, fetchFreshStatus, gateway, pushToast, runningScenario]);
+
+  const runDemoScenario = useCallback(
+    async (scenario: 'A' | 'B' | 'C' | 'D' | 'E') => {
+      if (runningScenario !== null || clusterActionBusy !== null) return;
+      setScenariosDropdownOpen(false);
+      setRunningScenario(scenario);
+
+      try {
+        if (scenario === 'A') {
+          const status = await fetchFreshStatus();
+          const leader = status ? findActiveLeaderNode(status) : null;
+          if (!status || !leader || !leader.status) {
+            pushToast({
+              tone: 'error',
+              title: 'Scenario A · No Active Leader',
+              detail: 'Cluster has no active leader. Heal or reset the cluster first.',
+            });
+            return;
+          }
+
+          const units = leader.status.units || {};
+          if (units['HEL-AMB-3']?.status === 'BUSY') {
+            pushToast(
+              {
+                tone: 'info',
+                title: 'Scenario A · Preparing ALS Pool',
+                detail: 'Releasing HEL-AMB-3 so it is the sole available ALS unit…',
+              },
+              3500
+            );
+            await gateway.postRelease({
+              request_id: generateRequestId('scen-a-rel'),
+              unit_id: 'HEL-AMB-3',
+              target_node: leader.id,
+              follow_redirects: true,
+            });
+          }
+
+          const zonesToOccupy: ZoneCode[] = [];
+          if (units['TAM-AMB-3']?.status === 'AVAILABLE') zonesToOccupy.push('TAM');
+          if (units['TUR-AMB-3']?.status === 'AVAILABLE') zonesToOccupy.push('TUR');
+
+          if (zonesToOccupy.length > 0) {
+            pushToast(
+              {
+                tone: 'info',
+                title: 'Scenario A · Step 1/2: Occupy TAM/TUR ALS',
+                detail: `Dispatching high-priority calls to ${zonesToOccupy.join(' & ')} so HEL-AMB-3 is the sole free ALS unit…`,
+              },
+              4000
+            );
+            for (const zone of zonesToOccupy) {
+              await gateway.postDispatch({
+                request_id: generateRequestId('scen-a-setup'),
+                incident_id: allocateIncidentId(status),
+                location: zone,
+                priority: 'high',
+                incident_type: `ALS Setup (${zone})`,
+                target_node: leader.id,
+                follow_redirects: true,
+              });
+            }
+          }
+
+          const preRaceStatus = (await fetchFreshStatus()) ?? status;
+          const activeLeader = findActiveLeaderNode(preRaceStatus) ?? leader;
+          const follower = preRaceStatus.nodes.find(
+            (n) => n.id !== activeLeader.id && n.reachable && n.status && !n.status.crashed
+          );
+          const secondTarget = follower ? follower.id : activeLeader.id;
+
+          pushToast(
+            {
+              tone: 'info',
+              title: 'Scenario A · Step 2/2: Racing 2 Concurrent HEL Calls',
+              detail: follower
+                ? `Sending simultaneous HEL P1 dispatches to ${capitalizeNode(activeLeader.id)} (Leader) & ${capitalizeNode(follower.id)} (Follower → 307)…`
+                : `Sending 2 simultaneous HEL P1 dispatches to ${capitalizeNode(activeLeader.id)}…`,
+            },
+            4500
+          );
+
+          const incLeader = allocateIncidentId(preRaceStatus);
+          const incFollower = allocateIncidentId(preRaceStatus);
+
+          const [resLeader, resFollower] = await Promise.all([
+            gateway.postDispatch({
+              request_id: generateRequestId('scen-a-ldr'),
+              incident_id: incLeader,
+              location: 'HEL',
+              priority: 'high',
+              incident_type: 'Cardiac Arrest (Race Test)',
+              target_node: activeLeader.id,
+              follow_redirects: true,
+            }),
+            gateway.postDispatch({
+              request_id: generateRequestId('scen-a-flw'),
+              incident_id: incFollower,
+              location: 'HEL',
+              priority: 'high',
+              incident_type: 'Cardiac Arrest (Race Test)',
+              target_node: secondTarget,
+              follow_redirects: true,
+            }),
+          ]);
+
+          await fetchFreshStatus();
+          void pollEventsNow();
+
+          const results = [resLeader, resFollower];
+          const winners = results.filter((r) => r.httpStatus === 200 && r.data.ok);
+          const conflicts = results.filter((r) => r.httpStatus === 409);
+          const redirected = results.find((r) => Boolean(r.data.redirected_from));
+          const redirectBadge = redirected?.data.redirected_from
+            ? `307 Redirect: ${capitalizeNode(redirected.data.redirected_from)} → ${capitalizeNode(
+                redirected.data.handled_by || activeLeader.id
+              )}`
+            : undefined;
+
+          if (winners.length === 1 && conflicts.length === 1) {
+            pushToast({
+              tone: 'success',
+              title: 'Scenario A · Race Condition Resolved',
+              detail: `${winners[0].data.unit_id || 'HEL-AMB-3'} assigned to 1 request, 1 rejected (409)`,
+              redirectBadge,
+            });
+          } else {
+            pushToast({
+              tone: 'warning',
+              title: `Scenario A · Completed (${winners.length}×200, ${conflicts.length}×409)`,
+              detail: `Leader (${capitalizeNode(activeLeader.id)}): HTTP ${resLeader.httpStatus}; Peer (${capitalizeNode(
+                secondTarget
+              )}): HTTP ${resFollower.httpStatus}.`,
+              redirectBadge,
+            });
+          }
+          return;
+        }
+
+        if (scenario === 'B') {
+          const status = await fetchFreshStatus();
+          const oldLeaderNode = status ? findActiveLeaderNode(status) : null;
+          if (!status || !oldLeaderNode || !oldLeaderNode.status) {
+            pushToast({
+              tone: 'warning',
+              title: 'Scenario B · No Active Leader',
+              detail: 'No active leader found to crash. Restart crashed nodes or heal links first.',
+            });
+            return;
+          }
+          const oldLeader = oldLeaderNode.id;
+          const oldTerm = oldLeaderNode.status.term;
+
+          pushToast(
+            {
+              tone: 'info',
+              title: `Scenario B · Crashing Leader ${capitalizeNode(oldLeader)}`,
+              detail: `Stopping ${capitalizeNode(oldLeader)} (Term ${oldTerm}) and waiting for failover election…`,
+            },
+            5000
+          );
+
+          const crashRes = await gateway.postNodeAdmin(oldLeader, 'crash', {});
+          if (crashRes.httpStatus !== 200 || !crashRes.data.ok) {
+            pushToast({
+              tone: 'error',
+              title: 'Scenario B · Crash Failed',
+              detail: crashRes.data.error || `HTTP ${crashRes.httpStatus}`,
+            });
+            return;
+          }
+
+          const electedStatus = await pollClusterUntil(
+            (st) =>
+              st.nodes.some(
+                (n) =>
+                  n.id !== oldLeader &&
+                  n.reachable &&
+                  n.status &&
+                  !n.status.crashed &&
+                  n.status.role === 'LEADER'
+              ),
+            12000,
+            350
+          );
+
+          if (!electedStatus) {
+            pushToast({
+              tone: 'error',
+              title: 'Scenario B · Election Timed Out',
+              detail: `No new leader elected within 12s after crashing ${capitalizeNode(oldLeader)}.`,
+            });
+            return;
+          }
+
+          const newLeaderNode = electedStatus.nodes.find(
+            (n) =>
+              n.id !== oldLeader &&
+              n.reachable &&
+              n.status &&
+              !n.status.crashed &&
+              n.status.role === 'LEADER'
+          )!;
+          const newLeader = newLeaderNode.id;
+          const newTerm = newLeaderNode.status!.term;
+
+          pushToast(
+            {
+              tone: 'info',
+              title: `Scenario B · Elected ${capitalizeNode(newLeader)} (Term ${newTerm})`,
+              detail: 'Sending live failover verification dispatch to new leader…',
+            },
+            4000
+          );
+
+          const dispRes = await gateway.postDispatch({
+            request_id: generateRequestId('scen-b'),
+            incident_id: allocateIncidentId(electedStatus),
+            location: 'TAM',
+            priority: 'low',
+            incident_type: 'Failover Verification',
+            target_node: newLeader,
+            follow_redirects: true,
+          });
+
+          await fetchFreshStatus();
+          void pollEventsNow();
+
+          if (dispRes.httpStatus === 200 && dispRes.data.ok) {
+            pushToast({
+              tone: 'success',
+              title: 'Scenario B · Leader Failover Complete',
+              detail: `New leader ${capitalizeNode(newLeader)} elected in Term ${newTerm}, failover dispatch committed (${dispRes.data.unit_id}, #${dispRes.data.index ?? '?'})`,
+            });
+          } else {
+            pushToast({
+              tone: 'warning',
+              title: `Scenario B · New Leader ${capitalizeNode(newLeader)} (Term ${newTerm})`,
+              detail: `Failover dispatch returned HTTP ${dispRes.httpStatus}: ${dispRes.data.error || 'failed'}`,
+            });
+          }
+          return;
+        }
+
+        if (scenario === 'C') {
+          const status = await fetchFreshStatus();
+          if (!status) {
+            pushToast({
+              tone: 'error',
+              title: 'Scenario C · Cluster Unreachable',
+              detail: 'Could not query cluster status.',
+            });
+            return;
+          }
+          const crashedNodes = status.nodes.filter((n) => n.reachable && n.status?.crashed);
+          if (crashedNodes.length === 0) {
+            pushToast({
+              tone: 'info',
+              title: 'No crashed nodes — run Scenario B first',
+            });
+            return;
+          }
+
+          const crashedIds = crashedNodes.map((n) => n.id);
+          pushToast(
+            {
+              tone: 'info',
+              title: `Scenario C · Restarting ${crashedIds.map(capitalizeNode).join(', ')}`,
+              detail: 'Replaying persisted WAL from disk and waiting for log catch-up…',
+            },
+            5000
+          );
+
+          const restartErrors: string[] = [];
+          for (const nid of crashedIds) {
+            const res = await gateway.postNodeAdmin(nid, 'restart', {});
+            if (res.httpStatus !== 200 || !res.data.ok) {
+              restartErrors.push(`${nid}: ${res.data.error || `HTTP ${res.httpStatus}`}`);
+            }
+          }
+          if (restartErrors.length === crashedIds.length) {
+            pushToast({
+              tone: 'error',
+              title: 'Scenario C · Restart Failed',
+              detail: restartErrors.join('; '),
+            });
+            return;
+          }
+
+          const syncedStatus = await pollClusterUntil((st) => {
+            const ldr = findActiveLeaderNode(st);
+            if (!ldr || !ldr.status) return false;
+            const targetCommit = ldr.status.commit_index;
+            return crashedIds.every((id) => {
+              const node = st.nodes.find((n) => n.id === id);
+              return Boolean(
+                node &&
+                  node.reachable &&
+                  node.status &&
+                  !node.status.crashed &&
+                  node.status.last_applied >= targetCommit
+              );
+            });
+          }, 12000, 350);
+
+          void pollEventsNow();
+
+          if (syncedStatus) {
+            const ldr = findActiveLeaderNode(syncedStatus);
+            const commitNum = ldr?.status?.commit_index ?? 0;
+            pushToast({
+              tone: 'success',
+              title: 'Scenario C · Nodes Caught Up',
+              detail: `Restarted ${crashedIds.map(capitalizeNode).join(', ')}, caught up to commit #${commitNum}`,
+            });
+          } else {
+            pushToast({
+              tone: 'warning',
+              title: 'Scenario C · Restarted (Catch-up Pending)',
+              detail: `Restarted ${crashedIds.map(capitalizeNode).join(', ')}, still replicating logs after 12s.`,
+            });
+          }
+          return;
+        }
+
+        if (scenario === 'D') {
+          const status = await fetchFreshStatus();
+          const oldLeaderNode = status ? findActiveLeaderNode(status) : null;
+          if (!status || !oldLeaderNode || !oldLeaderNode.status) {
+            pushToast({
+              tone: 'warning',
+              title: 'Scenario D · No Active Leader',
+              detail: 'No active leader found to partition.',
+            });
+            return;
+          }
+
+          const oldLeader = oldLeaderNode.id;
+          const peers = status.nodes.filter((n) => n.id !== oldLeader).map((n) => n.id);
+          if (peers.length === 0) {
+            pushToast({
+              tone: 'warning',
+              title: 'Scenario D · No Peers Found',
+              detail: 'Need at least 3 nodes for a 2+1 partition.',
+            });
+            return;
+          }
+
+          pushToast(
+            {
+              tone: 'info',
+              title: `Scenario D · Isolating Leader ${capitalizeNode(oldLeader)}`,
+              detail: `Cutting links to ${peers.map(capitalizeNode).join(' & ')} and waiting for majority election…`,
+            },
+            5000
+          );
+
+          for (const peer of peers) {
+            await gateway.postNodeAdmin(oldLeader, 'link', { peer, blocked: true });
+          }
+
+          const partStatus = await pollClusterUntil(
+            (st) =>
+              st.nodes.some(
+                (n) =>
+                  n.id !== oldLeader &&
+                  n.reachable &&
+                  n.status &&
+                  !n.status.crashed &&
+                  n.status.role === 'LEADER'
+              ),
+            12000,
+            350
+          );
+
+          if (!partStatus) {
+            pushToast({
+              tone: 'error',
+              title: 'Scenario D · Majority Election Timed Out',
+              detail: 'Majority partition did not elect a new leader within 12s.',
+            });
+            return;
+          }
+
+          const newLeaderNode = partStatus.nodes.find(
+            (n) =>
+              n.id !== oldLeader &&
+              n.reachable &&
+              n.status &&
+              !n.status.crashed &&
+              n.status.role === 'LEADER'
+          )!;
+          const newLeader = newLeaderNode.id;
+
+          pushToast(
+            {
+              tone: 'info',
+              title: `Scenario D · Majority Elected ${capitalizeNode(newLeader)}`,
+              detail: `Testing majority commit on ${capitalizeNode(newLeader)} vs isolated ${capitalizeNode(oldLeader)} (504)…`,
+            },
+            6500
+          );
+
+          const majInc = allocateIncidentId(partStatus);
+          const minInc = allocateIncidentId(partStatus, 'INC-LOST');
+
+          const [majRes, minRes] = await Promise.all([
+            gateway.postDispatch({
+              request_id: generateRequestId('scen-d-maj'),
+              incident_id: majInc,
+              location: 'TUR',
+              priority: 'low',
+              incident_type: 'Majority Partition Call',
+              target_node: newLeader,
+              follow_redirects: true,
+            }),
+            gateway.postDispatch({
+              request_id: generateRequestId('scen-d-min'),
+              incident_id: minInc,
+              location: 'HEL',
+              priority: 'low',
+              incident_type: 'Isolated Minority Call',
+              target_node: oldLeader,
+              follow_redirects: false,
+            }),
+          ]);
+
+          await fetchFreshStatus();
+          void pollEventsNow();
+
+          const majOk = majRes.httpStatus === 200 && majRes.data.ok;
+          const minRejected = minRes.httpStatus === 504;
+
+          if (majOk && minRejected) {
+            pushToast({
+              tone: 'success',
+              title: 'Scenario D · Split-Brain Prevented (2+1)',
+              detail: `Majority committed on ${capitalizeNode(newLeader)} (${majRes.data.unit_id}, #${majRes.data.index ?? '?'}); isolated ${capitalizeNode(oldLeader)} returned 504`,
+            });
+          } else {
+            pushToast({
+              tone: 'warning',
+              title: 'Scenario D · Partition Test Finished',
+              detail: `Majority (${capitalizeNode(newLeader)}): HTTP ${majRes.httpStatus}; isolated ${capitalizeNode(oldLeader)}: HTTP ${minRes.httpStatus}`,
+            });
+          }
+          return;
+        }
+
+        if (scenario === 'E') {
+          pushToast(
+            {
+              tone: 'info',
+              title: 'Scenario E · Healing Partition',
+              detail: 'Restoring all network links and waiting for single Leader & commit convergence…',
+            },
+            5000
+          );
+
+          const healRes = await gateway.postHealLinks();
+          if (healRes.httpStatus !== 200 || !healRes.data.ok) {
+            pushToast({
+              tone: 'error',
+              title: `Scenario E · Heal Failed (HTTP ${healRes.httpStatus})`,
+              detail: healRes.data.error || 'Could not heal links.',
+            });
+            return;
+          }
+
+          const convergedStatus = await pollClusterUntil((st) => {
+            if (st.links.some((l) => l.blocked)) return false;
+            const active = st.nodes.filter((n) => n.reachable && n.status && !n.status.crashed);
+            if (active.length === 0) return false;
+            const activeLeaders = active.filter((n) => n.status!.role === 'LEADER');
+            if (activeLeaders.length !== 1) return false;
+            const commits = new Set(active.map((n) => n.status!.commit_index));
+            return (
+              commits.size === 1 &&
+              active.every((n) => n.status!.last_applied === n.status!.commit_index)
+            );
+          }, 12000, 350);
+
+          void pollEventsNow();
+
+          if (convergedStatus) {
+            const ldr = findActiveLeaderNode(convergedStatus);
+            const commitNum = ldr?.status?.commit_index ?? 0;
+            pushToast({
+              tone: 'success',
+              title: 'Scenario E · Partition Healed',
+              detail: `Partition healed, converged on ${capitalizeNode(ldr?.id || 'Leader')} (#${commitNum})`,
+            });
+          } else {
+            pushToast({
+              tone: 'warning',
+              title: 'Scenario E · Links Healed (Converging)',
+              detail: 'All links restored; cluster still converging after 12s.',
+            });
+          }
+        }
+      } catch (err) {
+        pushToast({
+          tone: 'error',
+          title: `Scenario ${scenario} Error`,
+          detail: err instanceof Error ? err.message : 'Unexpected network error.',
+        });
+      } finally {
+        setRunningScenario(null);
+        void pollEventsNow();
+      }
+    },
+    [
+      allocateIncidentId,
+      clusterActionBusy,
+      fetchFreshStatus,
+      gateway,
+      pollClusterUntil,
+      pollEventsNow,
+      pushToast,
+      runningScenario,
+    ]
+  );
 
   const handleManualReconnect = async (specificOrigin?: string) => {
     setRetryingConnection(true);
@@ -1330,14 +2069,14 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen flex bg-[#09090B] text-zinc-100">
+    <div className="min-h-screen flex bg-[#101011] text-zinc-100">
       {/* MAIN WORKSPACE */}
       <div className="flex-1 flex flex-col min-w-0">
         {/* TOP HEADER BAR */}
-        <header className="bg-[#111113] border-b border-zinc-800/90 px-6 py-3 flex items-center justify-between gap-4 sticky top-0 z-40">
+        <header className="bg-[#0f0f10] border-b border-white/[0.08] px-6 h-14 flex items-center justify-between gap-4 sticky top-0 z-40">
           <div className="flex items-center gap-3 min-w-0">
             <span className="w-2.5 h-5 rounded-xs bg-[#F97316] inline-block shrink-0" />
-            <h1 className="text-[19px] font-extrabold tracking-tight text-white whitespace-nowrap truncate">
+            <h1 className="text-[15px] font-medium text-zinc-100 whitespace-nowrap truncate">
               Distributed Ambulance Dispatch System
             </h1>
           </div>
@@ -1347,35 +2086,198 @@ export default function App() {
             {clusterStatus && !gatewayDisconnected && (
               <div
                 title={`Active API gateway: ${activeOrigin}`}
-                className="hidden md:flex items-center gap-1.5 bg-[#18181B] border border-zinc-800 rounded-full px-3 py-1.5 text-[11.5px] text-zinc-400 font-mono whitespace-nowrap"
+                className="hidden md:flex items-center gap-2 px-2 text-xs text-zinc-500 font-mono whitespace-nowrap"
               >
                 <span
-                  className={`w-2 h-2 rounded-full ${
-                    activeOrigin !== gateway.getInitialOrigin() ? 'bg-amber-400' : 'bg-emerald-400'
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    activeOrigin !== gateway.getInitialOrigin() ? 'bg-amber-400' : 'bg-[#4cc38a]'
                   }`}
                 />
                 <span>
                   {activeOrigin !== gateway.getInitialOrigin() ? 'failover:' : 'via'}{' '}
-                  <strong className="text-zinc-200">{clusterStatus.observed_by}</strong>
+                  <strong className="text-zinc-100">{clusterStatus.observed_by}</strong>
                 </span>
               </div>
             )}
 
-            {/* Region Selector Dropdown */}
-            <div className="relative">
+            {/* Demo Scenarios Dropdown */}
+            <div className="relative" ref={scenariosMenuRef}>
               <button
                 type="button"
-                onClick={() => setRegionDropdownOpen((o) => !o)}
-                className="flex items-center gap-2 bg-[#18181B] hover:bg-zinc-800 border border-zinc-700/80 rounded-full px-4 py-1.5 text-[13px] text-zinc-300 transition-colors cursor-pointer whitespace-nowrap"
+                aria-expanded={scenariosDropdownOpen}
+                aria-haspopup="menu"
+                onClick={() => {
+                  setScenariosDropdownOpen((o) => !o);
+                  setRegionDropdownOpen(false);
+                }}
+                className={`flex items-center gap-2 border rounded-lg px-3 h-8 text-[13px] transition-colors cursor-pointer whitespace-nowrap ${
+                  runningScenario
+                    ? 'bg-[#F97316]/[0.12] border-[#F97316]/40 text-[#fdac6c]'
+                    : 'bg-[#232325] hover:bg-[#2a2a2d] border-white/[0.08] text-zinc-100'
+                }`}
+              >
+                {runningScenario ? (
+                  <Loader2 className="w-3.5 h-3.5 text-[#F97316] animate-spin shrink-0" />
+                ) : (
+                  <FlaskConical className="w-3.5 h-3.5 text-[#F97316] shrink-0" />
+                )}
+                <span className="font-medium">
+                  {runningScenario === 'RESET'
+                    ? 'Resetting…'
+                    : runningScenario
+                    ? `Running ${runningScenario}…`
+                    : 'Demo Scenarios'}
+                </span>
+                <ChevronDown
+                  className={`w-4 h-4 text-zinc-400 transition-transform ${
+                    scenariosDropdownOpen ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
+
+              {scenariosDropdownOpen && (
+                <div
+                  role="menu"
+                  className="absolute right-0 mt-1.5 w-[340px] max-w-[calc(100vw-2rem)] bg-[#19191b] rounded-xl shadow-[0_12px_32px_rgba(0,0,0,0.55)] border border-white/[0.08] p-1.5 z-50"
+                >
+                  <div className="px-2.5 pt-1.5 pb-1 text-[11px] font-medium text-zinc-500">
+                    Simulate
+                  </div>
+
+                  {(
+                    [
+                      {
+                        key: 'A' as const,
+                        title: 'A · Race Condition',
+                        desc: 'Occupy TAM/TUR ALS, race 2 HEL calls across Leader + Follower',
+                      },
+                      {
+                        key: 'B' as const,
+                        title: 'B · Crash Leader',
+                        desc: 'Crash active Leader, elect new Leader & verify live dispatch',
+                      },
+                      {
+                        key: 'D' as const,
+                        title: 'D · Partition Leader (2+1)',
+                        desc: 'Isolate Leader, commit on majority (200) & reject minority (504)',
+                      },
+                    ] as const
+                  ).map((item) => (
+                    <button
+                      key={item.key}
+                      type="button"
+                      role="menuitem"
+                      disabled={runningScenario !== null || clusterActionBusy !== null}
+                      onClick={() => void runDemoScenario(item.key)}
+                      className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-[#2a2a2d] disabled:opacity-45 disabled:cursor-not-allowed flex items-start gap-2.5 transition-colors cursor-pointer"
+                    >
+                      <span className="w-5 h-5 rounded-md bg-[#232325] border border-white/[0.08] font-mono text-[11px] text-[#fdac6c] flex items-center justify-center shrink-0 mt-0.5">
+                        {item.key}
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="text-[13px] font-medium text-zinc-100 leading-tight">
+                          {item.title}
+                        </div>
+                        <div className="text-[11px] text-zinc-500 mt-0.5 leading-snug">
+                          {item.desc}
+                        </div>
+                      </div>
+                      {runningScenario === item.key && (
+                        <Loader2 className="w-3.5 h-3.5 text-[#F97316] animate-spin shrink-0 mt-1" />
+                      )}
+                    </button>
+                  ))}
+
+                  <div className="my-1.5 border-t border-white/[0.08]" />
+
+                  <div className="px-2.5 pt-1 pb-1 text-[11px] font-medium text-zinc-500">
+                    Recover &amp; Reset
+                  </div>
+
+                  {(
+                    [
+                      {
+                        key: 'C' as const,
+                        title: 'C · Restart Crashed Nodes',
+                        desc: 'Restart crashed nodes & wait for WAL catch-up to Leader',
+                      },
+                      {
+                        key: 'E' as const,
+                        title: 'E · Heal Partition',
+                        desc: 'Restore links, step down old Leader & converge commit index',
+                      },
+                    ] as const
+                  ).map((item) => (
+                    <button
+                      key={item.key}
+                      type="button"
+                      role="menuitem"
+                      disabled={runningScenario !== null || clusterActionBusy !== null}
+                      onClick={() => void runDemoScenario(item.key)}
+                      className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-[#2a2a2d] disabled:opacity-45 disabled:cursor-not-allowed flex items-start gap-2.5 transition-colors cursor-pointer"
+                    >
+                      <span className="w-5 h-5 rounded-md bg-[#232325] border border-white/[0.08] font-mono text-[11px] text-[#6fd6a1] flex items-center justify-center shrink-0 mt-0.5">
+                        {item.key}
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="text-[13px] font-medium text-zinc-100 leading-tight">
+                          {item.title}
+                        </div>
+                        <div className="text-[11px] text-zinc-500 mt-0.5 leading-snug">
+                          {item.desc}
+                        </div>
+                      </div>
+                      {runningScenario === item.key && (
+                        <Loader2 className="w-3.5 h-3.5 text-[#F97316] animate-spin shrink-0 mt-1" />
+                      )}
+                    </button>
+                  ))}
+
+                  <div className="my-1.5 border-t border-white/[0.06]" />
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={runningScenario !== null || clusterActionBusy !== null}
+                    onClick={() => void handleGlobalReset()}
+                    className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-[#e5484d]/[0.1] disabled:opacity-45 disabled:cursor-not-allowed flex items-start gap-2.5 transition-colors cursor-pointer"
+                  >
+                    <span className="w-5 h-5 rounded-md bg-[#e5484d]/[0.12] border border-[#e5484d]/30 text-[#f48a8d] flex items-center justify-center shrink-0 mt-0.5">
+                      <RotateCcw
+                        className={`w-3 h-3 ${runningScenario === 'RESET' ? 'animate-spin' : ''}`}
+                      />
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[13px] font-medium text-[#f48a8d] leading-tight">
+                        Global Reset
+                      </div>
+                      <div className="text-[11px] text-zinc-500 mt-0.5 leading-snug">
+                        Heal links, restart nodes, clear Request Queue &amp; release all 9 units
+                      </div>
+                    </div>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Region Selector Dropdown */}
+            <div className="relative" ref={regionMenuRef}>
+              <button
+                type="button"
+                onClick={() => {
+                  setRegionDropdownOpen((o) => !o);
+                  setScenariosDropdownOpen(false);
+                }}
+                className="flex items-center gap-2 bg-[#232325] hover:bg-[#2a2a2d] border border-white/[0.08] rounded-lg px-3 h-8 text-[13px] text-zinc-400 transition-colors cursor-pointer whitespace-nowrap"
               >
                 <span>
-                  Region: <strong className="font-bold text-[#F97316]">{selectedRegion}</strong>
+                  Region <strong className="font-medium text-zinc-100">{selectedRegion}</strong>
                 </span>
                 <ChevronDown className="w-4 h-4 text-zinc-400" />
               </button>
 
               {regionDropdownOpen && (
-                <div className="absolute right-0 mt-1.5 w-48 bg-[#18181B] rounded-xl shadow-2xl border border-zinc-700 py-1.5 z-50">
+                <div className="absolute right-0 mt-1 w-48 bg-[#232325] rounded-xl shadow-[0_8px_24px_rgba(0,0,0,0.4)] border border-white/[0.08] p-1 z-50">
                   {(['All Regions', 'Helsinki (HEL)', 'Tampere (TAM)', 'Turku (TUR)'] as RegionFilter[]).map(
                     (region) => (
                       <button
@@ -1386,12 +2288,12 @@ export default function App() {
                           setStationFilter('All Stations');
                           setRegionDropdownOpen(false);
                         }}
-                        className={`w-full text-left px-4 py-2 text-xs font-medium hover:bg-zinc-800 flex items-center justify-between cursor-pointer ${
-                          selectedRegion === region ? 'text-[#F97316] font-bold' : 'text-zinc-200'
+                        className={`w-full text-left px-3 h-8 rounded-lg text-[13px] hover:bg-[#2a2a2d] flex items-center justify-between cursor-pointer ${
+                          selectedRegion === region ? 'text-zinc-100' : 'text-zinc-400'
                         }`}
                       >
                         <span>{region}</span>
-                        {selectedRegion === region && <Check className="w-3.5 h-3.5" />}
+                        {selectedRegion === region && <Check className="w-4 h-4 text-[#F97316]" />}
                       </button>
                     )
                   )}
@@ -1403,31 +2305,31 @@ export default function App() {
 
         {/* SLEEK PEER FAILOVER BANNER (only shown when all known gateways are unreachable) */}
         {gatewayDisconnected && (
-          <div className="px-4 md:px-5 pt-4 max-w-[1400px] w-full mx-auto">
-            <div className="bg-[#18181B] border border-red-500/40 rounded-2xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-4 shadow-[0_4px_24px_rgba(0,0,0,0.5)]">
+          <div className="px-4 md:px-6 pt-6 max-w-[1440px] w-full mx-auto">
+            <div className="bg-[#19191b] border border-[#e5484d]/30 rounded-2xl p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
               <div className="flex items-start gap-3">
-                <div className="w-9 h-9 rounded-full bg-red-500/15 text-red-400 border border-red-500/30 flex items-center justify-center shrink-0 mt-0.5">
+                <div className="w-8 h-8 rounded-lg bg-[#e5484d]/10 text-[#e5484d] flex items-center justify-center shrink-0 mt-0.5">
                   <WifiOff className="w-4 h-4" />
                 </div>
                 <div className="space-y-1">
-                  <div className="text-[13.5px] font-extrabold text-white">
-                    Cluster Gateway Unreachable — Auto-Failover Exhausted
+                  <div className="text-sm font-medium text-zinc-100">
+                    Cluster gateway unreachable, auto-failover exhausted
                   </div>
-                  <div className="text-[12px] text-zinc-400">
+                  <div className="text-[13px] text-zinc-400">
                     None of the known DEDS nodes responded. If running on course VMs over a single SSH tunnel whose host stopped, re-tunnel to a surviving node:
                   </div>
-                  <div className="font-mono text-[11.5px] bg-[#09090B] border border-zinc-800 rounded-lg px-2.5 py-1.5 text-[#FB923C] inline-block">
+                  <div className="font-mono text-[11px] bg-[#0f0f10] border border-white/[0.08] rounded-lg px-3 py-1.5 text-zinc-100 inline-block">
                     ssh -L 8001:127.0.0.1:8002 &lt;user&gt;@svm-11.cs.helsinki.fi
                   </div>
                   {knownPeers.length > 0 && (
                     <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                      <span className="text-[11px] text-zinc-500">Known peers:</span>
+                      <span className="text-[11px] text-zinc-500">Known peers</span>
                       {knownPeers.map((peerUrl) => (
                         <button
                           key={peerUrl}
                           type="button"
                           onClick={() => void handleManualReconnect(peerUrl)}
-                          className="text-[11px] font-mono bg-[#09090B] hover:border-[#F97316] border border-zinc-700 text-zinc-300 px-2 py-0.5 rounded-full transition-colors cursor-pointer"
+                          className="text-[11px] font-mono bg-[#0f0f10] hover:bg-[#2a2a2d] border border-white/[0.08] text-zinc-400 px-2 py-0.5 rounded-md transition-colors cursor-pointer"
                         >
                           {peerUrl}
                         </button>
@@ -1440,108 +2342,79 @@ export default function App() {
                 type="button"
                 disabled={retryingConnection}
                 onClick={() => void handleManualReconnect()}
-                className="bg-[#F97316] hover:bg-[#EA580C] disabled:opacity-50 text-black text-[12px] font-bold px-4 py-2 rounded-full flex items-center gap-1.5 shrink-0 cursor-pointer self-start md:self-center"
+                className="bg-[#F97316] hover:bg-[#EA580C] disabled:opacity-50 text-black text-[13px] font-medium px-4 h-9 rounded-lg flex items-center gap-2 shrink-0 cursor-pointer self-start md:self-center"
               >
-                <RefreshCw className={`w-3.5 h-3.5 ${retryingConnection ? 'animate-spin' : ''}`} />
-                <span>{retryingConnection ? 'Probing…' : 'Retry Connection'}</span>
+                <RefreshCw className={`w-4 h-4 ${retryingConnection ? 'animate-spin' : ''}`} />
+                <span>{retryingConnection ? 'Probing…' : 'Retry connection'}</span>
               </button>
             </div>
           </div>
         )}
 
         {/* MAIN SCROLLABLE CONTENT */}
-        <main className="p-4 md:p-5 space-y-4 max-w-[1400px] w-full mx-auto">
+        <main className="p-4 md:p-6 space-y-6 max-w-[1440px] w-full mx-auto">
           {/* 1. DISPATCHER OPERATIONS CONSOLE */}
-          <section className="bg-[#111113] rounded-2xl border border-zinc-800/90 shadow-[0_4px_24px_rgba(0,0,0,0.5)] p-5">
+          <section className="bg-[#19191b] rounded-2xl border border-white/[0.08] p-5">
             {/* Section Title */}
-            <div className="flex items-center gap-2.5">
-              <Monitor className="w-5 h-5 text-[#F97316] stroke-[2.2]" />
-              <h2 className="text-[17px] font-extrabold text-white tracking-tight">
-                Dispatcher Operations Console
+            <div className="flex items-center gap-2">
+              <Monitor className="w-4 h-4 text-zinc-500" />
+              <h2 className="text-[15px] font-medium text-zinc-100">
+                Dispatcher operations console
               </h2>
             </div>
 
             {/* 4 KPI Stat Cards */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5 mt-4">
-              {/* Total Ambulances */}
-              <div className="bg-[#18181B] border border-zinc-800 rounded-2xl px-4 py-3.5 flex items-center gap-3.5">
-                <div className="w-11 h-11 rounded-full bg-[#F97316]/15 text-[#F97316] border border-[#F97316]/30 flex items-center justify-center shrink-0">
-                  <AmbulanceFrontIcon className="w-5 h-5" />
-                </div>
-                <div>
-                  <div className="text-[12.5px] font-medium text-zinc-400">Total Ambulances</div>
-                  <div className="text-[28px] font-extrabold text-white leading-tight tabular-nums">
-                    {totalAmbulances}
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 mt-5">
+              {(
+                [
+                  ['Total ambulances', totalAmbulances, 'neutral'],
+                  ['Available', availableAmbulances, 'green'],
+                  ['Assigned / en route', assignedAmbulances, 'accent'],
+                  ['Active requests', activeRequestsCount, 'red'],
+                ] as const
+              ).map(([label, value, tone]) => (
+                <div key={label} className="bg-[#111112] border border-white/[0.06] rounded-xl px-5 py-4">
+                  <div className="flex items-center gap-2 text-[13px] text-zinc-400">
+                    <span className={`w-2 h-2 rounded-full ${DOT_COLOR[tone]}`} />
+                    {label}
+                  </div>
+                  <div
+                    className={`mt-2 text-[28px] leading-none font-medium tabular-nums ${
+                      value > 0 && tone !== 'neutral' ? DOT_TEXT[tone] : 'text-zinc-100'
+                    }`}
+                  >
+                    {value}
                   </div>
                 </div>
-              </div>
-
-              {/* Available */}
-              <div className="bg-[#18181B] border border-zinc-800 rounded-2xl px-4 py-3.5 flex items-center gap-3.5">
-                <div className="w-11 h-11 rounded-full bg-emerald-500/15 text-emerald-400 border border-emerald-500/25 flex items-center justify-center shrink-0">
-                  <Check className="w-5 h-5 stroke-[2.8]" />
-                </div>
-                <div>
-                  <div className="text-[12.5px] font-medium text-zinc-400">Available</div>
-                  <div className="text-[28px] font-extrabold text-white leading-tight tabular-nums">
-                    {availableAmbulances}
-                  </div>
-                </div>
-              </div>
-
-              {/* Assigned / En Route */}
-              <div className="bg-[#18181B] border border-zinc-800 rounded-2xl px-4 py-3.5 flex items-center gap-3.5">
-                <div className="w-11 h-11 rounded-full bg-amber-500/15 text-[#FB923C] border border-amber-500/25 flex items-center justify-center shrink-0">
-                  <Clock className="w-5 h-5 stroke-[2.4]" />
-                </div>
-                <div>
-                  <div className="text-[12.5px] font-medium text-zinc-400">Assigned / En Route</div>
-                  <div className="text-[28px] font-extrabold text-white leading-tight tabular-nums">
-                    {assignedAmbulances}
-                  </div>
-                </div>
-              </div>
-
-              {/* Active Requests */}
-              <div className="bg-[#18181B] border border-zinc-800 rounded-2xl px-4 py-3.5 flex items-center gap-3.5">
-                <div className="w-11 h-11 rounded-full bg-red-500/15 text-red-400 border border-red-500/25 flex items-center justify-center shrink-0">
-                  <AlertTriangle className="w-5 h-5 stroke-[2.3]" />
-                </div>
-                <div>
-                  <div className="text-[12.5px] font-medium text-zinc-400">Active Requests</div>
-                  <div className="text-[28px] font-extrabold text-white leading-tight tabular-nums">
-                    {activeRequestsCount}
-                  </div>
-                </div>
-              </div>
+              ))}
             </div>
 
             {/* Request Queue Sub-Container */}
-            <div className="mt-4 bg-[#161619] border border-zinc-800/90 rounded-2xl p-4">
+            <div className="mt-8">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
-                  <QueueClusterIcon className="w-5 h-5 text-[#F97316]" />
-                  <h3 className="text-[15.5px] font-extrabold text-white">Request Queue</h3>
+                  <QueueClusterIcon className="w-4 h-4 text-zinc-500" />
+                  <h3 className="text-[15px] font-medium text-zinc-100">Request queue</h3>
                 </div>
 
                 <button
                   type="button"
                   onClick={() => openNewDispatchModal()}
-                  className="bg-[#F97316] hover:bg-[#EA580C] text-black text-[12.5px] font-bold px-4 py-1.5 rounded-full flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer whitespace-nowrap"
+                  className="bg-[#F97316] hover:bg-[#EA580C] text-black text-[13px] font-medium px-3 h-8 rounded-lg flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
                 >
-                  <Plus className="w-4 h-4 stroke-[2.5]" />
-                  <span>New Dispatch</span>
+                  <Plus className="w-4 h-4" />
+                  <span>New dispatch</span>
                 </button>
               </div>
 
               {/* Filter Tabs & Search Bar */}
-              <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
-                <div className="flex flex-wrap items-center gap-2">
+              <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-1">
                   {(
                     [
                       { key: 'All', label: `All (${allCount})` },
                       { key: 'Pending', label: `Pending (${pendingCount})` },
-                      { key: 'In Progress', label: `In Progress (${inProgressCount})` },
+                      { key: 'In Progress', label: `In progress (${inProgressCount})` },
                       { key: 'Completed', label: `Completed (${completedCount})` },
                     ] as const
                   ).map((tab) => (
@@ -1549,10 +2422,10 @@ export default function App() {
                       key={tab.key}
                       type="button"
                       onClick={() => setQueueTab(tab.key)}
-                      className={`px-3.5 py-1 rounded-full text-[12.5px] font-semibold transition-colors cursor-pointer whitespace-nowrap tabular-nums ${
+                      className={`px-3 h-8 rounded-lg text-[13px] transition-colors cursor-pointer whitespace-nowrap tabular-nums ${
                         queueTab === tab.key
-                          ? 'bg-[#F97316] text-black font-bold shadow-xs'
-                          : 'text-zinc-300 hover:bg-zinc-800'
+                          ? 'bg-[#F97316]/[0.12] text-[#fdac6c]'
+                          : 'text-zinc-400 hover:text-zinc-100'
                       }`}
                     >
                       {tab.label}
@@ -1562,91 +2435,67 @@ export default function App() {
 
                 {/* Search Input */}
                 <div className="relative w-full sm:w-64">
-                  <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <Search className="w-4 h-4 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
                     type="text"
                     value={queueSearch}
                     onChange={(e) => setQueueSearch(e.target.value)}
-                    placeholder="Search by ID, incident or zone..."
-                    className="w-full bg-[#09090B] border border-zinc-800 rounded-full pl-9 pr-3.5 py-1.5 text-[12px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-[#F97316]"
+                    placeholder="Search requests"
+                    className="w-full bg-[#232325] border border-white/[0.08] rounded-lg pl-9 pr-3 h-8 text-[13px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-[#F97316]"
                   />
                 </div>
               </div>
 
               {/* Request Queue Table */}
-              <div className="mt-3 overflow-x-auto">
+              <div className="mt-4 overflow-x-auto">
                 <table className="w-full text-left border-collapse">
                   <thead>
-                    <tr className="border-b border-zinc-800 text-[12px] font-medium text-zinc-400">
-                      <th className="py-2.5 px-2 font-medium">Request ID</th>
-                      <th className="py-2.5 px-2 font-medium">Incident / Type</th>
-                      <th className="py-2.5 px-2 font-medium">Location</th>
-                      <th className="py-2.5 px-2 font-medium text-center">Priority</th>
-                      <th className="py-2.5 px-2 font-medium text-center">Status</th>
-                      <th className="py-2.5 px-2 font-medium text-center">Assigned Unit</th>
-                      <th className="py-2.5 px-2 font-medium text-center">Actions</th>
+                    <tr className="border-b border-white/[0.08] text-xs text-zinc-400">
+                      <th className="h-9 px-3 font-normal">Request ID</th>
+                      <th className="h-9 px-3 font-normal">Incident / type</th>
+                      <th className="h-9 px-3 font-normal">Location</th>
+                      <th className="h-9 px-3 font-normal">Priority</th>
+                      <th className="h-9 px-3 font-normal">Status</th>
+                      <th className="h-9 px-3 font-normal">Assigned unit</th>
+                      <th className="h-9 px-3 font-normal text-right">Actions</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-zinc-800/80 text-[13px]">
+                  <tbody className="divide-y divide-white/[0.06] text-[13px]">
                     {filteredRequests.map((req) => (
-                      <tr key={req.id} className="hover:bg-zinc-800/40 transition-colors">
-                        <td className="py-3 px-2 font-extrabold text-white whitespace-nowrap tabular-nums">
+                      <tr key={req.id} className="hover:bg-white/[0.03] transition-colors">
+                        <td className="py-3 px-3 font-mono text-[13px] text-zinc-100 whitespace-nowrap tabular-nums">
                           {req.id}
                         </td>
-                        <td className="py-3 px-2 font-medium text-zinc-200">
+                        <td className="py-3 px-3 text-zinc-100">
                           <div>{req.incidentType}</div>
-                          <div className="text-[11px] text-zinc-500 font-mono">
-                            Req: {req.requiredCapability}
+                          <div className="mt-0.5 text-xs text-zinc-500 font-mono">
+                            Req: <span className={req.requiredCapability === 'ALS' ? 'text-zinc-300' : ''}>{req.requiredCapability}</span>
                             {req.etaMinutes !== null ? ` · ETA ${req.etaMinutes} min` : ''}
                           </div>
                         </td>
-                        <td className="py-3 px-2 font-medium text-zinc-300 max-w-[160px] leading-snug">
+                        <td className="py-3 px-3 text-zinc-400 max-w-[160px] leading-snug">
                           {req.locationLabel}
                         </td>
-                        <td className="py-3 px-2 text-center whitespace-nowrap">
-                          {req.priority === 'P1' && (
-                            <span className="inline-block bg-red-500/15 text-red-400 border border-red-500/30 font-bold text-[12px] px-3 py-0.5 rounded-full tabular-nums">
-                              &bull; P1
-                            </span>
-                          )}
-                          {req.priority === 'P2' && (
-                            <span className="inline-block bg-[#F97316]/15 text-[#FB923C] border border-[#F97316]/35 font-bold text-[12px] px-3 py-0.5 rounded-full tabular-nums">
-                              &bull; P2
-                            </span>
-                          )}
-                          {req.priority === 'P3' && (
-                            <span className="inline-block bg-zinc-800 text-zinc-300 border border-zinc-700 font-bold text-[12px] px-3 py-0.5 rounded-full tabular-nums">
-                              &bull; P3
-                            </span>
-                          )}
+                        <td className="py-3 px-3 whitespace-nowrap font-mono">
+                          <StatusDot tone={req.priority === 'P1' ? 'red' : req.priority === 'P2' ? 'amber' : 'neutral'}>
+                            {req.priority}
+                          </StatusDot>
                         </td>
-                        <td className="py-3 px-2 text-center whitespace-nowrap">
-                          {req.status === 'Pending' && (
-                            <span className="inline-block bg-amber-500/15 text-amber-300 border border-amber-500/30 font-bold text-[12px] px-3.5 py-0.5 rounded-full">
-                              Pending
-                            </span>
-                          )}
-                          {req.status === 'En Route' && (
-                            <span className="inline-block bg-[#F97316]/20 text-[#FB923C] border border-[#F97316]/40 font-bold text-[12px] px-3.5 py-0.5 rounded-full">
-                              En Route
-                            </span>
-                          )}
-                          {req.status === 'Completed' && (
-                            <span className="inline-block bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 font-bold text-[12px] px-3.5 py-0.5 rounded-full">
-                              Completed
-                            </span>
-                          )}
+                        <td className="py-3 px-3 whitespace-nowrap">
+                          <StatusDot tone={req.status === 'Pending' ? 'amber' : req.status === 'En Route' ? 'accent' : 'green'}>
+                            {req.status === 'En Route' ? 'En route' : req.status}
+                          </StatusDot>
                         </td>
-                        <td className="py-3 px-2 text-center font-extrabold text-white whitespace-nowrap tabular-nums">
+                        <td className="py-3 px-3 font-mono text-[13px] text-zinc-100 whitespace-nowrap tabular-nums">
                           {req.assignedUnit ? req.assignedUnit : '—'}
                         </td>
-                        <td className="py-3 px-2 text-center whitespace-nowrap">
+                        <td className="py-3 px-3 text-right whitespace-nowrap">
                           {req.status === 'Pending' && req.retryPayload && (
                             <button
                               type="button"
                               disabled={dispatchSubmitting}
                               onClick={() => void executeDispatch(req.retryPayload!)}
-                              className="w-24 py-1.5 rounded-full bg-[#F97316] hover:bg-[#EA580C] disabled:opacity-50 text-black font-bold text-[12px] transition-colors cursor-pointer"
+                              className="w-20 h-7 rounded-md bg-[#F97316] hover:bg-[#EA580C] disabled:opacity-50 text-black font-medium text-xs transition-colors cursor-pointer"
                             >
                               Retry
                             </button>
@@ -1658,7 +2507,7 @@ export default function App() {
                                 setUpdateModalRequest(req);
                                 setUpdateTargetNode('AUTO');
                               }}
-                              className="w-24 py-1.5 rounded-full border border-[#F97316] text-[#FB923C] hover:bg-[#F97316]/15 font-semibold text-[12px] transition-colors cursor-pointer bg-transparent"
+                              className="w-20 h-7 rounded-md border border-white/[0.08] bg-[#232325] text-zinc-100 hover:bg-[#2a2a2d] font-medium text-xs transition-colors cursor-pointer"
                             >
                               Update
                             </button>
@@ -1667,7 +2516,7 @@ export default function App() {
                             <button
                               type="button"
                               onClick={() => setViewModalRequest(req)}
-                              className="w-24 py-1.5 rounded-full border border-zinc-700 text-zinc-200 hover:bg-zinc-800 font-semibold text-[12px] transition-colors cursor-pointer bg-transparent"
+                              className="w-20 h-7 rounded-md border border-white/[0.08] text-zinc-400 hover:text-zinc-100 hover:bg-[#2a2a2d] font-medium text-xs transition-colors cursor-pointer bg-transparent"
                             >
                               View
                             </button>
@@ -1677,9 +2526,9 @@ export default function App() {
                     ))}
                     {filteredRequests.length === 0 && (
                       <tr>
-                        <td colSpan={7} className="py-6 text-center text-xs text-zinc-500">
+                        <td colSpan={7} className="py-8 text-center text-[13px] text-zinc-500">
                           {requests.length === 0
-                            ? 'No incidents dispatched yet. Click "+ New Dispatch" to commit a live emergency request via Raft.'
+                            ? 'No incidents dispatched yet. Use New dispatch to commit a live emergency request via Raft.'
                             : 'No dispatch requests match the current filter.'}
                         </td>
                       </tr>
@@ -1691,51 +2540,49 @@ export default function App() {
           </section>
 
           {/* 2. MIDDLE TWO-COLUMN ROW: CLUSTER STATUS & TECHNICAL EVENT LOG */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-stretch">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-stretch">
             {/* Left Card: Cluster Status (Distributed System) */}
-            <section className="bg-[#111113] rounded-2xl border border-zinc-800/90 shadow-[0_4px_24px_rgba(0,0,0,0.5)] p-5 flex flex-col justify-between">
+            <section className="bg-[#19191b] rounded-2xl border border-white/[0.08] p-5 flex flex-col justify-between">
               <div>
                 {/* Header */}
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
-                    <Layers className="w-5 h-5 text-[#F97316] stroke-[2.2]" />
-                    <h2 className="text-[15.5px] font-extrabold text-white">
-                      Cluster Status (Distributed System)
+                    <Layers className="w-4 h-4 text-zinc-500" />
+                    <h2 className="text-[15px] font-medium text-zinc-100">
+                      Cluster status
                     </h2>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
-                      disabled={clusterActionBusy !== null}
+                      disabled={clusterActionBusy !== null || runningScenario !== null}
                       onClick={() => void handleHealAllLinks()}
-                      className="flex items-center gap-1 bg-[#18181B] hover:bg-zinc-800 disabled:opacity-50 border border-zinc-700/80 text-zinc-200 text-[11px] font-semibold px-2.5 py-1 rounded-full transition-colors cursor-pointer whitespace-nowrap"
+                      className="flex items-center gap-1.5 bg-[#232325] hover:bg-[#2a2a2d] disabled:opacity-50 border border-white/[0.08] text-zinc-100 text-xs font-medium px-2.5 h-7 rounded-md transition-colors cursor-pointer whitespace-nowrap"
                     >
-                      <Link2 className="w-3 h-3 text-[#FB923C]" />
-                      <span>{clusterActionBusy === 'heal' ? 'Healing…' : 'Heal Links'}</span>
+                      <Link2 className="w-3.5 h-3.5 text-zinc-500" />
+                      <span>{clusterActionBusy === 'heal' ? 'Healing…' : 'Heal links'}</span>
                     </button>
                     <button
                       type="button"
-                      disabled={clusterActionBusy !== null}
-                      onClick={() => void handleResetCluster()}
-                      className="flex items-center gap-1 bg-[#18181B] hover:bg-zinc-800 disabled:opacity-50 border border-zinc-700/80 text-zinc-200 text-[11px] font-semibold px-2.5 py-1 rounded-full transition-colors cursor-pointer whitespace-nowrap"
+                      disabled={clusterActionBusy !== null || runningScenario !== null}
+                      onClick={() => void handleGlobalReset()}
+                      className="flex items-center gap-1.5 bg-[#232325] hover:bg-[#2a2a2d] disabled:opacity-50 border border-white/[0.08] text-zinc-100 text-xs font-medium px-2.5 h-7 rounded-md transition-colors cursor-pointer whitespace-nowrap"
                     >
-                      <RotateCcw className={`w-3 h-3 text-[#FB923C] ${clusterActionBusy === 'reset' ? 'animate-spin' : ''}`} />
-                      <span>{clusterActionBusy === 'reset' ? 'Resetting…' : 'Reset Cluster'}</span>
+                      <RotateCcw className={`w-3.5 h-3.5 text-zinc-500 ${clusterActionBusy === 'reset' || runningScenario === 'RESET' ? 'animate-spin' : ''}`} />
+                      <span>{clusterActionBusy === 'reset' || runningScenario === 'RESET' ? 'Resetting…' : 'Reset cluster'}</span>
                     </button>
-                    <span className={`${clusterHealthBadge.cls} text-[12px] font-bold px-3 py-1 rounded-full whitespace-nowrap`}>
-                      {clusterHealthBadge.label}
+                    <span className="pl-2">
+                      <StatusDot tone={clusterHealthBadge.tone}>{clusterHealthBadge.label}</StatusDot>
                     </span>
                   </div>
                 </div>
 
                 {/* Compact Animated Small Circular Servers & Connections */}
-                <div className="mt-3.5 bg-[#09090B] border border-zinc-800 rounded-xl px-3 pt-2.5 pb-2">
-                  <div className="flex items-center justify-between text-[10.5px] text-zinc-400 px-1">
-                    <span className="font-bold uppercase tracking-wider text-[#FB923C]">
-                      Live Server Connections
-                    </span>
-                    <span>Click server circle to crash/restart &middot; Cut links</span>
+                <div className="mt-4 bg-[#0f0f10] border border-white/[0.06] rounded-xl px-4 pt-3 pb-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-500">
+                    <span className="text-zinc-400">Live server connections</span>
+                    <span>Click a server to crash or restart &middot; cut links on the lines</span>
                   </div>
 
                   <div className="relative w-full max-w-[520px] h-[180px] mx-auto select-none isolate">
@@ -1839,7 +2686,7 @@ export default function App() {
                             )}
                             <circle
                               r={nodeRadius}
-                              fill="#141417"
+                              fill="#19191b"
                               stroke={
                                 isOffline
                                   ? '#EF4444'
@@ -1886,13 +2733,13 @@ export default function App() {
                             left: `${(geom.midX / 520) * 100}%`,
                             top: `${(geom.midY / 180) * 100}%`,
                           }}
-                          className={`-translate-x-1/2 -translate-y-1/2 absolute z-10 flex items-center gap-0.5 px-2 py-0.5 rounded-full text-[9.5px] font-semibold border transition-colors cursor-pointer disabled:opacity-50 ${
+                          className={`-translate-x-1/2 -translate-y-1/2 absolute z-10 flex items-center gap-1 px-1.5 h-5 rounded-md text-[11px] font-medium border transition-colors cursor-pointer disabled:opacity-50 ${
                             link.blocked
-                              ? 'bg-red-950/90 border-red-500/60 text-red-300'
-                              : 'bg-[#141417] border-zinc-700 text-zinc-400 hover:text-white hover:border-[#F97316]'
+                              ? 'bg-[#2a1416] border-[#e5484d]/40 text-[#f2a7aa]'
+                              : 'bg-[#19191b] border-white/[0.08] text-zinc-500 hover:text-zinc-100 hover:bg-[#232325]'
                           }`}
                         >
-                          <Scissors className="w-2.5 h-2.5" />
+                          <Scissors className="w-3 h-3" />
                           <span>{link.blocked ? 'Heal' : 'Cut'}</span>
                         </button>
                       );
@@ -1938,23 +2785,23 @@ export default function App() {
                           }
                           className="-translate-x-1/2 -translate-y-1/2 absolute z-10 rounded-full flex flex-col items-center justify-center text-center cursor-pointer group disabled:opacity-60"
                         >
-                          <span className="text-[11px] font-extrabold text-white leading-tight group-hover:text-[#FB923C] transition-colors">
+                          <span className="text-[11px] font-medium text-zinc-100 leading-tight group-hover:text-[#F97316] transition-colors">
                             {node.label}
                           </span>
                           <span
-                            className={`text-[8.5px] font-bold uppercase tracking-wider mt-0.5 ${
+                            className={`text-[10px] font-medium mt-0.5 ${
                               isOffline
                                 ? 'text-red-400'
                                 : isLeader
                                 ? 'text-[#F97316]'
                                 : isCandidate
                                 ? 'text-yellow-400'
-                                : 'text-zinc-300'
+                                : 'text-zinc-400'
                             }`}
                           >
                             {roleLabel}
                           </span>
-                          <span className="text-[9px] font-mono text-zinc-400 tabular-nums mt-0.5">
+                          <span className="text-[10px] font-mono text-zinc-500 tabular-nums mt-0.5">
                             {timerText}
                           </span>
                         </button>
@@ -1963,7 +2810,7 @@ export default function App() {
                   </div>
 
                   {/* Compact Legend */}
-                  <div className="flex flex-wrap items-center justify-center gap-4 pt-1 border-t border-zinc-800/80 text-[10px] text-zinc-400">
+                  <div className="flex flex-wrap items-center justify-center gap-4 pt-3 border-t border-white/[0.06] text-[11px] text-zinc-500">
                     <span className="flex items-center gap-1.5">
                       <span className="w-2 h-2 rounded-full bg-[#F97316] inline-block" />
                       heartbeat from leader
@@ -1982,29 +2829,25 @@ export default function App() {
                 </div>
 
                 {/* Current Term, Commit Index, and Quorum Readouts */}
-                <div className="mt-4 flex flex-wrap items-center gap-6 text-[13px] text-zinc-400">
+                <div className="mt-5 flex flex-wrap items-baseline gap-x-8 gap-y-2 text-[13px] text-zinc-500">
                   <div>
-                    <span>Current Term:</span>{' '}
-                    <strong className="font-extrabold text-[#F97316] ml-1 tabular-nums">
-                      {currentTerm}
-                    </strong>
+                    Current term
+                    <span className="ml-2 font-mono text-[#fdac6c] tabular-nums">{currentTerm}</span>
                   </div>
                   <div>
-                    <span>Commit Index:</span>{' '}
-                    <strong className="font-extrabold text-[#F97316] ml-1 tabular-nums">
-                      {commitIndex}
-                    </strong>
+                    Commit index
+                    <span className="ml-2 font-mono text-zinc-100 tabular-nums">{commitIndex}</span>
                   </div>
                   {clusterStatus && (
                     <div>
-                      <span>Quorum:</span>{' '}
-                      <strong
-                        className={`font-extrabold ml-1 tabular-nums ${
-                          clusterStatus.quorum_available ? 'text-emerald-400' : 'text-red-400'
+                      Quorum
+                      <span
+                        className={`ml-2 font-mono tabular-nums ${
+                          clusterStatus.quorum_available ? 'text-[#6fd6a1]' : 'text-[#f48a8d]'
                         }`}
                       >
                         {clusterStatus.active_count}/{clusterStatus.cluster_size}
-                      </strong>
+                      </span>
                     </div>
                   )}
                 </div>
@@ -2013,18 +2856,14 @@ export default function App() {
                 <div className="mt-3 overflow-x-auto">
                   <table className="w-full text-left border-collapse">
                     <thead>
-                      <tr className="bg-[#18181B] text-zinc-300 text-[12.5px]">
-                        <th className="py-2.5 px-3.5 font-semibold rounded-l-lg">
-                          Server / Region
-                        </th>
-                        <th className="py-2.5 px-3.5 font-semibold text-center">Role</th>
-                        <th className="py-2.5 px-3.5 font-semibold">Status</th>
-                        <th className="py-2.5 px-3.5 font-semibold rounded-r-lg">
-                          Replication Lag
-                        </th>
+                      <tr className="border-b border-white/[0.08] text-xs text-zinc-400">
+                        <th className="h-9 px-3 font-normal">Server / region</th>
+                        <th className="h-9 px-3 font-normal">Role</th>
+                        <th className="h-9 px-3 font-normal">Status</th>
+                        <th className="h-9 px-3 font-normal">Replication lag</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-zinc-800/80 text-[13.5px]">
+                    <tbody className="divide-y divide-white/[0.06] text-[13px]">
                       {nodesList.map((node) => {
                         const st = node.status;
                         const isOffline = !node.reachable || !st || st.crashed;
@@ -2042,38 +2881,41 @@ export default function App() {
                           : 'Healthy';
 
                         return (
-                          <tr key={node.id} className="hover:bg-zinc-800/30">
-                            <td className="py-2.5 px-3.5 font-bold text-white whitespace-nowrap">
-                              <div>{node.label} Server</div>
+                          <tr key={node.id} className="hover:bg-white/[0.03]">
+                            <td className="py-2.5 px-3 text-zinc-100 whitespace-nowrap">
+                              <div className="flex items-center gap-2">
+                                <span className="w-2 h-2 rounded-sm shrink-0" style={{ background: nodeColor(node.id) }} />
+                                {node.label} Server
+                              </div>
                               {node.host && node.port && (
-                                <div className="text-[10.5px] font-mono font-normal text-zinc-500">
+                                <div className="pl-4 text-xs font-mono text-zinc-500">
                                   {node.host}:{node.port}
                                 </div>
                               )}
                             </td>
-                            <td className="py-2.5 px-3.5 text-center whitespace-nowrap">
-                              {role === 'Leader' ? (
-                                <span className="inline-block bg-[#F97316]/20 text-[#FB923C] border border-[#F97316]/40 font-semibold text-[12px] px-4 py-0.5 rounded-full">
-                                  Leader
-                                </span>
-                              ) : role === 'Offline' ? (
-                                <span className="inline-block bg-red-500/20 text-red-300 border border-red-500/30 font-semibold text-[12px] px-4 py-0.5 rounded-full">
-                                  Offline
-                                </span>
-                              ) : role === 'Candidate' ? (
-                                <span className="inline-block bg-yellow-500/15 text-yellow-300 border border-yellow-500/30 font-semibold text-[12px] px-4 py-0.5 rounded-full">
-                                  Candidate
-                                </span>
-                              ) : (
-                                <span className="inline-block bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 font-semibold text-[12px] px-4 py-0.5 rounded-full">
-                                  Follower
-                                </span>
-                              )}
+                            <td className="py-2.5 px-3 whitespace-nowrap">
+                              <StatusDot
+                                tone={
+                                  role === 'Leader'
+                                    ? 'accent'
+                                    : role === 'Offline'
+                                    ? 'red'
+                                    : role === 'Candidate'
+                                    ? 'amber'
+                                    : 'neutral'
+                                }
+                              >
+                                {role}
+                              </StatusDot>
                             </td>
-                            <td className="py-2.5 px-3.5 font-medium text-zinc-200 whitespace-nowrap">
-                              {statusText}
+                            <td className="py-2.5 px-3 whitespace-nowrap">
+                              <span className={statusText === 'Healthy' ? DOT_TEXT.green : DOT_TEXT.red}>{statusText}</span>
                             </td>
-                            <td className="py-2.5 px-3.5 font-medium text-zinc-200 whitespace-nowrap tabular-nums">
+                            <td
+                              className={`py-2.5 px-3 font-mono whitespace-nowrap tabular-nums ${
+                                formatReplicationLag(node).includes('behind') ? DOT_TEXT.amber : 'text-zinc-400'
+                              }`}
+                            >
                               {formatReplicationLag(node)}
                             </td>
                           </tr>
@@ -2081,7 +2923,7 @@ export default function App() {
                       })}
                       {nodesList.length === 0 && (
                         <tr>
-                          <td colSpan={4} className="py-5 text-center text-xs text-zinc-500">
+                          <td colSpan={4} className="py-8 text-center text-[13px] text-zinc-500">
                             Connecting to cluster status stream…
                           </td>
                         </tr>
@@ -2093,71 +2935,76 @@ export default function App() {
             </section>
 
             {/* Right Card: Technical Event Log */}
-            <section className="bg-[#111113] rounded-2xl border border-zinc-800/90 shadow-[0_4px_24px_rgba(0,0,0,0.5)] p-5 flex flex-col">
+            <section className="bg-[#19191b] rounded-2xl border border-white/[0.08] p-5 flex flex-col">
               <div className="flex items-center justify-between gap-2">
-                <h2 className="text-[15.5px] font-extrabold text-white">Technical Event Log</h2>
-                <span className="text-[11px] font-mono text-zinc-500 tabular-nums">
+                <h2 className="text-[15px] font-medium text-zinc-100">Technical event log</h2>
+                <span className="text-xs font-mono text-zinc-500 tabular-nums">
                   {eventLog.length} events
                 </span>
               </div>
 
-              <div className="mt-3 border border-zinc-800 rounded-lg bg-[#09090B] overflow-y-scroll flex-1 max-h-[430px] event-log-scroll font-mono text-[12px]">
-                <div className="divide-y divide-zinc-800/80">
+              <div className="mt-4 relative flex-1 min-h-[430px] lg:min-h-0">
+              <div className="absolute inset-0 border border-white/[0.06] rounded-xl bg-[#0f0f10] overflow-y-scroll event-log-scroll font-mono text-[12px]">
+                <div className="divide-y divide-white/[0.06]">
                   {eventLog.map((entry) => (
                     <div
                       key={entry.id}
-                      className="px-3 py-2 flex items-baseline gap-3 hover:bg-zinc-900"
+                      className="px-3 py-2 flex items-baseline gap-3 hover:bg-white/[0.03]"
                     >
-                      <span className="text-[#FB923C] shrink-0 w-16 tabular-nums">
+                      <span className={`w-1.5 h-1.5 rounded-full shrink-0 self-start mt-1.5 ${DOT_COLOR[eventTone(entry.message)]}`} />
+                      <span className="text-zinc-500 shrink-0 w-16 tabular-nums">
                         {entry.time}
                       </span>
-                      <span className="text-zinc-300 break-words min-w-0">
-                        <strong className="font-bold text-white">{entry.city}</strong>{' '}
+                      <span className="text-zinc-400 break-words min-w-0">
+                        <strong className="font-medium" style={{ color: nodeColor(entry.city) }}>
+                          {entry.city}
+                        </strong>{' '}
                         {entry.message}
                       </span>
                     </div>
                   ))}
                   {eventLog.length === 0 && (
-                    <div className="px-3 py-6 text-center text-zinc-500 text-xs">
+                    <div className="px-3 py-8 text-center text-zinc-500 text-[13px]">
                       Waiting for live Raft cluster events…
                     </div>
                   )}
                 </div>
               </div>
+              </div>
             </section>
           </div>
 
           {/* 3. AMBULANCE FLEET MANAGEMENT */}
-          <section className="bg-[#111113] rounded-2xl border border-zinc-800/90 shadow-[0_4px_24px_rgba(0,0,0,0.5)] p-5">
+          <section className="bg-[#19191b] rounded-2xl border border-white/[0.08] p-5">
             {/* Header Row */}
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5">
-                <AmbulanceSideIcon className="w-5 h-5 text-[#F97316]" />
-                <h2 className="text-[17px] font-extrabold text-white tracking-tight">
-                  Ambulance Fleet Management
+              <div className="flex items-center gap-2">
+                <AmbulanceSideIcon className="w-4 h-4 text-zinc-500" />
+                <h2 className="text-[15px] font-medium text-zinc-100">
+                  Ambulance fleet
                 </h2>
               </div>
 
               <button
                 type="button"
                 onClick={() => openNewDispatchModal()}
-                className="bg-[#F97316] hover:bg-[#EA580C] text-black text-[12.5px] font-bold px-4 py-2 rounded-full flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer whitespace-nowrap"
+                className="bg-[#F97316] hover:bg-[#EA580C] text-black text-[13px] font-medium px-3 h-8 rounded-lg flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
               >
-                <Plus className="w-4 h-4 stroke-[2.5]" />
-                <span>Dispatch Ambulance</span>
+                <Plus className="w-4 h-4" />
+                <span>Dispatch ambulance</span>
               </button>
             </div>
 
             {/* Search & Dropdown Filters Row */}
             <div className="mt-4 flex flex-wrap items-center gap-3">
               <div className="relative flex-1 min-w-[240px]">
-                <Search className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <Search className="w-4 h-4 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
                   type="text"
                   value={fleetSearch}
                   onChange={(e) => setFleetSearch(e.target.value)}
-                  placeholder="Search by ID, crew or zone..."
-                  className="w-full bg-[#18181B] border border-zinc-800 rounded-full pl-9 pr-4 py-2 text-[12.5px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-[#F97316]"
+                  placeholder="Search units"
+                  className="w-full bg-[#232325] border border-white/[0.08] rounded-lg pl-9 pr-3 h-8 text-[13px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-[#F97316]"
                 />
               </div>
 
@@ -2167,10 +3014,10 @@ export default function App() {
                   aria-label="Filter by station"
                   value={stationFilter}
                   onChange={(e) => setStationFilter(e.target.value)}
-                  className="appearance-none bg-[#18181B] hover:bg-zinc-800 border border-zinc-800 rounded-full pl-4 pr-9 py-2 text-[12.5px] font-bold text-zinc-200 focus:outline-none focus:border-[#F97316] cursor-pointer"
+                  className="appearance-none bg-[#232325] hover:bg-[#2a2a2d] border border-white/[0.08] rounded-lg pl-3 pr-9 h-8 text-[13px] text-zinc-100 focus:outline-none focus:border-[#F97316] cursor-pointer"
                 >
                   {stationsList.map((st) => (
-                    <option key={st} value={st} className="bg-[#18181B] text-zinc-100">
+                    <option key={st} value={st} className="bg-[#232325] text-zinc-100">
                       {st}
                     </option>
                   ))}
@@ -2184,15 +3031,15 @@ export default function App() {
                   aria-label="Filter by status"
                   value={statusFilter}
                   onChange={(e) => setStatusFilter(e.target.value)}
-                  className="appearance-none bg-[#18181B] hover:bg-zinc-800 border border-zinc-800 rounded-full pl-4 pr-9 py-2 text-[12.5px] font-bold text-zinc-200 focus:outline-none focus:border-[#F97316] cursor-pointer"
+                  className="appearance-none bg-[#232325] hover:bg-[#2a2a2d] border border-white/[0.08] rounded-lg pl-3 pr-9 h-8 text-[13px] text-zinc-100 focus:outline-none focus:border-[#F97316] cursor-pointer"
                 >
-                  <option value="All Status" className="bg-[#18181B] text-zinc-100">
-                    All Status
+                  <option value="All Status" className="bg-[#232325] text-zinc-100">
+                    All statuses
                   </option>
-                  <option value="Assigned" className="bg-[#18181B] text-zinc-100">
+                  <option value="Assigned" className="bg-[#232325] text-zinc-100">
                     Assigned
                   </option>
-                  <option value="Available" className="bg-[#18181B] text-zinc-100">
+                  <option value="Available" className="bg-[#232325] text-zinc-100">
                     Available
                   </option>
                 </select>
@@ -2204,73 +3051,55 @@ export default function App() {
             <div className="mt-4 overflow-x-auto">
               <table className="w-full text-left border-collapse">
                 <thead>
-                  <tr className="bg-[#18181B] border-y border-zinc-800 text-[12px] font-bold text-zinc-300">
-                    <th className="py-2.5 px-3">
-                      <div>Ambulance</div>
-                      <div>ID</div>
-                    </th>
-                    <th className="py-2.5 px-3">
-                      <div>Type &amp;</div>
-                      <div>Equipment</div>
-                    </th>
-                    <th className="py-2.5 px-3">Driver &amp; Paramedic</th>
-                    <th className="py-2.5 px-3">Current Station</th>
-                    <th className="py-2.5 px-3 text-center">Status</th>
-                    <th className="py-2.5 px-3 text-center">
-                      <div>Assigned</div>
-                      <div>Request</div>
-                    </th>
-                    <th className="py-2.5 px-3 text-center">Actions</th>
+                  <tr className="border-b border-white/[0.08] text-xs text-zinc-400">
+                    <th className="h-9 px-3 font-normal">Ambulance ID</th>
+                    <th className="h-9 px-3 font-normal">Type &amp; equipment</th>
+                    <th className="h-9 px-3 font-normal">Driver &amp; paramedic</th>
+                    <th className="h-9 px-3 font-normal">Current station</th>
+                    <th className="h-9 px-3 font-normal">Status</th>
+                    <th className="h-9 px-3 font-normal">Assigned request</th>
+                    <th className="h-9 px-3 font-normal text-right">Actions</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-zinc-800/80 text-[13px]">
+                <tbody className="divide-y divide-white/[0.06] text-[13px]">
                   {filteredFleet.map((unit) => (
-                    <tr key={unit.id} className="hover:bg-zinc-800/40 transition-colors">
-                      <td className="py-3 px-3 font-extrabold text-white whitespace-nowrap tabular-nums">
+                    <tr key={unit.id} className="hover:bg-white/[0.03] transition-colors">
+                      <td className="py-3 px-3 font-mono text-zinc-100 whitespace-nowrap tabular-nums">
                         {unit.id}
                       </td>
-                      <td className="py-3 px-3 font-medium text-zinc-300 whitespace-nowrap">
+                      <td className={`py-3 px-3 whitespace-nowrap ${unit.capability === 'ALS' ? 'text-zinc-100' : 'text-zinc-500'}`}>
                         {unit.typeEquipment}
                       </td>
                       <td className="py-3 px-3 leading-snug">
-                        <div className="font-extrabold text-white">{unit.driver} /</div>
-                        <div className="text-zinc-400 font-medium text-[12.5px]">
+                        <div className="text-zinc-100">{unit.driver} /</div>
+                        <div className="mt-0.5 text-zinc-500 text-xs">
                           {unit.paramedic}
                         </div>
                       </td>
-                      <td className="py-3 px-3 font-medium text-zinc-300 max-w-[175px] leading-snug">
+                      <td className="py-3 px-3 text-zinc-400 max-w-[175px] leading-snug">
                         {unit.station}
                       </td>
-                      <td className="py-3 px-3 text-center whitespace-nowrap">
-                        {unit.status === 'Assigned' && (
-                          <span className="inline-block bg-[#F97316]/20 text-[#FB923C] border border-[#F97316]/40 font-bold text-[12px] px-4 py-0.5 rounded-full">
-                            Assigned
-                          </span>
-                        )}
-                        {unit.status === 'Available' && (
-                          <span className="inline-block bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 font-bold text-[12px] px-4 py-0.5 rounded-full">
-                            Available
-                          </span>
-                        )}
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        <StatusDot tone={unit.status === 'Assigned' ? 'accent' : 'green'}>{unit.status}</StatusDot>
                       </td>
-                      <td className="py-3 px-3 text-center font-extrabold text-white whitespace-nowrap tabular-nums">
+                      <td className="py-3 px-3 font-mono text-zinc-100 whitespace-nowrap tabular-nums">
                         {unit.assignedRequest ? unit.assignedRequest : '—'}
                       </td>
-                      <td className="py-3 px-3 text-center whitespace-nowrap">
+                      <td className="py-3 px-3 text-right whitespace-nowrap">
                         <button
                           type="button"
                           onClick={() => setActiveFleetActionUnit(unit)}
                           aria-label={`Actions for ${unit.id}`}
-                          className="p-1.5 rounded-lg hover:bg-zinc-800 text-[#F97316] transition-colors cursor-pointer inline-flex items-center justify-center"
+                          className="w-7 h-7 rounded-md hover:bg-[#2a2a2d] text-zinc-400 hover:text-zinc-100 transition-colors cursor-pointer inline-flex items-center justify-center"
                         >
-                          <MoreHorizontal className="w-5 h-5" />
+                          <MoreHorizontal className="w-4 h-4" />
                         </button>
                       </td>
                     </tr>
                   ))}
                   {filteredFleet.length === 0 && (
                     <tr>
-                      <td colSpan={7} className="py-6 text-center text-xs text-zinc-500">
+                      <td colSpan={7} className="py-8 text-center text-[13px] text-zinc-500">
                         {fleet.length === 0
                           ? 'Loading replicated fleet state…'
                           : 'No vehicles match the selected filters.'}
@@ -2283,20 +3112,20 @@ export default function App() {
           </section>
 
           {/* 4. SHARED RECORD: RESCUE UNITS */}
-          <section className="bg-[#111113] rounded-2xl border border-zinc-800/90 shadow-[0_4px_24px_rgba(0,0,0,0.5)] p-5">
+          <section className="bg-[#19191b] rounded-2xl border border-white/[0.08] p-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2.5">
-                <Layers className="w-5 h-5 text-[#F97316] stroke-[2.2]" />
-                <h2 className="text-[17px] font-extrabold text-white tracking-tight">
-                  Shared Record: Rescue Units
+              <div className="flex items-center gap-2">
+                <Layers className="w-4 h-4 text-zinc-500" />
+                <h2 className="text-[15px] font-medium text-zinc-100">
+                  Shared record: rescue units
                 </h2>
               </div>
-              <span className="text-[12.5px] font-medium text-zinc-400">
+              <span className="text-[13px] text-zinc-500">
                 Same on every centre once committed via Raft
               </span>
             </div>
 
-            <div className="mt-4 flex flex-wrap lg:flex-nowrap items-stretch gap-3">
+            <div className="mt-5 flex flex-wrap lg:flex-nowrap items-stretch gap-4">
               {/* Live 9 Replicated Rescue Unit Cards */}
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 flex-1">
                 {regionFleet.map((unit) => {
@@ -2312,10 +3141,10 @@ export default function App() {
                   return (
                     <div
                       key={unit.id}
-                      className={`rounded-xl p-3.5 flex flex-col justify-between transition-all relative ${
+                      className={`rounded-xl p-4 flex flex-col justify-between transition-colors relative ${
                         isBusy
-                          ? 'border-[1.5px] border-[#F97316] bg-[#F97316]/10 shadow-xs'
-                          : 'border border-zinc-800 bg-[#18181B] hover:border-zinc-700 cursor-pointer'
+                          ? 'border border-[#F97316]/45 bg-[#F97316]/[0.07]'
+                          : 'border border-[#4cc38a]/20 bg-[#4cc38a]/[0.04] hover:bg-[#4cc38a]/[0.08] hover:border-[#4cc38a]/35 cursor-pointer'
                       }`}
                       onClick={() => {
                         if (!isBusy) {
@@ -2328,7 +3157,7 @@ export default function App() {
                     >
                       <div>
                         <div className="flex items-start justify-between gap-1">
-                          <span className="font-extrabold text-[13.5px] text-white tabular-nums mt-0.5">
+                          <span className="font-mono text-[13px] text-zinc-100 tabular-nums leading-7">
                             {unit.id}
                           </span>
                           {isBusy && (
@@ -2343,22 +3172,20 @@ export default function App() {
                                   follow_redirects: true,
                                 });
                               }}
-                              className="bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 border border-zinc-700 text-zinc-100 text-[11px] font-semibold px-2.5 py-0.5 rounded-full transition-colors cursor-pointer"
+                              className="bg-[#232325] hover:bg-[#2a2a2d] disabled:opacity-50 border border-white/[0.08] text-zinc-100 text-xs font-medium px-2.5 h-7 rounded-md transition-colors cursor-pointer"
                             >
                               {releaseSubmitting === unit.id ? '…' : 'Back'}
                             </button>
                           )}
                         </div>
 
-                        <div
-                          className={`text-[12.5px] font-extrabold mt-1.5 ${
-                            isBusy ? 'text-[#FB923C]' : 'text-emerald-400'
-                          }`}
-                        >
-                          {isBusy ? `On ${unit.assignedRequest}` : 'Available'}
+                        <div className="mt-2">
+                          <StatusDot tone={isBusy ? 'accent' : 'green'}>
+                            {isBusy ? `On ${unit.assignedRequest}` : 'Available'}
+                          </StatusDot>
                         </div>
 
-                        <div className="text-[12px] text-zinc-400 font-medium mt-1 leading-snug">
+                        <div className="text-xs text-zinc-500 mt-1 leading-snug">
                           {description}
                         </div>
                       </div>
@@ -2368,41 +3195,33 @@ export default function App() {
               </div>
 
               {/* Latest Requests Sub-Card */}
-              <div className="w-full lg:w-[310px] shrink-0 border border-zinc-800 bg-[#18181B] rounded-xl p-4">
+              <div className="w-full lg:w-[320px] shrink-0 border border-white/[0.06] bg-[#0f0f10] rounded-xl p-4">
                 <div className="flex items-center gap-2">
-                  <ClipboardList className="w-4 h-4 text-[#F97316] stroke-[2.2]" />
-                  <h3 className="text-[13.5px] font-extrabold text-white">Latest Requests</h3>
+                  <ClipboardList className="w-4 h-4 text-zinc-500" />
+                  <h3 className="text-sm font-medium text-zinc-100">Latest requests</h3>
                 </div>
 
-                <div className="mt-3 space-y-2.5 text-[12.5px]">
+                <div className="mt-3 space-y-0.5 text-[13px]">
                   {regionRequests.slice(0, 6).map((item) => (
                     <div
                       key={item.id}
                       onClick={() => setViewModalRequest(item)}
-                      className="flex items-center justify-between gap-2 hover:bg-zinc-800/50 rounded-md px-1.5 py-1 -mx-1.5 cursor-pointer transition-colors"
+                      className="flex items-center justify-between gap-3 hover:bg-white/[0.04] rounded-md px-2 h-8 -mx-2 cursor-pointer transition-colors"
                     >
-                      <span className="font-bold text-white w-16 shrink-0 tabular-nums">
+                      <span className="font-mono text-zinc-100 w-16 shrink-0 tabular-nums">
                         {item.id}
                       </span>
-                      <span className="font-semibold text-zinc-300 flex-1 truncate">
+                      <span className="text-zinc-400 flex-1 truncate">
                         {item.assignedUnit ? `${item.assignedUnit} · ${item.locationZone}` : item.locationLabel}
                       </span>
-                      <span
-                        className={`font-bold shrink-0 ${
-                          item.status === 'Completed'
-                            ? 'text-emerald-400'
-                            : item.status === 'Pending'
-                            ? 'text-amber-300'
-                            : 'text-[#FB923C]'
-                        }`}
-                      >
+                      <StatusDot tone={item.status === 'Completed' ? 'green' : item.status === 'Pending' ? 'amber' : 'accent'}>
                         {item.status === 'Completed' ? 'Resolved' : item.status === 'Pending' ? 'Pending' : 'Assigned'}
-                      </span>
+                      </StatusDot>
                     </div>
                   ))}
                   {regionRequests.length === 0 && (
-                    <div className="text-xs text-zinc-500 py-2">
-                      No committed requests yet. Click an Available unit card or &quot;+ New Dispatch&quot;.
+                    <div className="text-[13px] text-zinc-500 py-2">
+                      No committed requests yet. Click an available unit card or New dispatch.
                     </div>
                   )}
                 </div>
@@ -2416,54 +3235,40 @@ export default function App() {
       {toasts.length > 0 && (
         <div className="fixed bottom-4 right-4 z-50 flex flex-col gap-2 max-w-sm w-[calc(100vw-2rem)] pointer-events-none">
           {toasts.map((t) => {
-            const borderCls =
-              t.tone === 'success'
-                ? 'border-emerald-500/40'
-                : t.tone === 'warning'
-                ? 'border-[#F97316]/50'
-                : t.tone === 'error'
-                ? 'border-red-500/50'
-                : 'border-zinc-700';
-            const titleCls =
-              t.tone === 'success'
-                ? 'text-emerald-400'
-                : t.tone === 'warning'
-                ? 'text-[#FB923C]'
-                : t.tone === 'error'
-                ? 'text-red-400'
-                : 'text-white';
+            const toastTone: DotTone =
+              t.tone === 'success' ? 'green' : t.tone === 'warning' ? 'amber' : t.tone === 'error' ? 'red' : 'neutral';
 
             return (
               <div
                 key={t.id}
-                className={`pointer-events-auto bg-[#111113]/95 backdrop-blur-md border ${borderCls} rounded-xl p-3.5 shadow-2xl text-xs`}
+                className="pointer-events-auto bg-[#232325] border border-white/[0.08] rounded-xl p-4 shadow-[0_8px_24px_rgba(0,0,0,0.4)] text-[13px]"
               >
                 <div className="flex items-start justify-between gap-2">
-                  <div className={`font-extrabold ${titleCls}`}>{t.title}</div>
+                  <StatusDot tone={toastTone}>{t.title}</StatusDot>
                   <button
                     type="button"
                     onClick={() => dismissToast(t.id)}
-                    className="text-zinc-500 hover:text-zinc-200 cursor-pointer shrink-0"
+                    className="text-zinc-500 hover:text-zinc-100 cursor-pointer shrink-0"
                   >
-                    <X className="w-3.5 h-3.5" />
+                    <X className="w-4 h-4" />
                   </button>
                 </div>
                 {t.redirectBadge && (
-                  <div className="mt-1.5 inline-flex items-center gap-1 bg-[#F97316]/15 border border-[#F97316]/35 text-[#FB923C] font-mono text-[10.5px] font-bold px-2 py-0.5 rounded-full">
-                    <ArrowRightLeft className="w-3 h-3" />
+                  <div className="mt-2 pl-3.5 flex items-center gap-1.5 text-zinc-500 font-mono text-xs">
+                    <ArrowRightLeft className="w-3.5 h-3.5" />
                     <span>{t.redirectBadge}</span>
                   </div>
                 )}
-                {t.detail && <div className="mt-1 text-zinc-300 leading-snug">{t.detail}</div>}
+                {t.detail && <div className="mt-1 pl-3.5 text-zinc-400 leading-snug">{t.detail}</div>}
                 {t.retryAction && (
-                  <div className="mt-2">
+                  <div className="mt-3 pl-3.5">
                     <button
                       type="button"
                       onClick={() => {
                         dismissToast(t.id);
                         t.retryAction?.();
                       }}
-                      className="px-3 py-1 rounded-full bg-[#F97316] hover:bg-[#EA580C] text-black font-bold text-[11px] cursor-pointer"
+                      className="px-3 h-7 rounded-md bg-[#F97316] hover:bg-[#EA580C] text-black font-medium text-xs cursor-pointer transition-colors"
                     >
                       {t.retryLabel || 'Retry'}
                     </button>
@@ -2479,86 +3284,86 @@ export default function App() {
 
       {/* 1. New Dispatch Modal (POST /cluster/dispatch) */}
       {dispatchModalOpen && (
-        <div className="fixed inset-0 bg-black/75 backdrop-blur-[2px] flex items-center justify-center p-4 z-50">
-          <div className="bg-[#111113] rounded-2xl border border-zinc-800 shadow-2xl max-w-md w-full p-5 text-zinc-100">
-            <div className="flex items-center justify-between pb-3 border-b border-zinc-800">
-              <h3 className="text-base font-extrabold text-white">New Emergency Dispatch</h3>
+        <div className="fixed inset-0 bg-black/60 flex items-center justify-center p-4 z-50">
+          <div className="bg-[#19191b] rounded-2xl border border-white/[0.08] shadow-[0_8px_24px_rgba(0,0,0,0.4)] max-w-md w-full p-6 text-zinc-100">
+            <div className="flex items-center justify-between pb-4 border-b border-white/[0.08]">
+              <h3 className="text-[15px] font-medium text-zinc-100">New emergency dispatch</h3>
               <button
                 type="button"
                 onClick={() => setDispatchModalOpen(false)}
-                className="text-zinc-400 hover:text-zinc-200 cursor-pointer"
+                className="text-zinc-400 hover:text-zinc-100 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <form onSubmit={handleSubmitDispatchForm} className="mt-4 space-y-3.5 text-xs">
-              <div className="grid grid-cols-2 gap-3">
+            <form onSubmit={handleSubmitDispatchForm} className="mt-5 space-y-4 text-[13px]">
+              <div className="grid grid-cols-2 gap-4">
                 <div>
-                  <label className="block font-bold text-zinc-300 mb-1">Incident ID</label>
+                  <label className="block text-zinc-400 mb-1.5">Incident ID</label>
                   <input
                     type="text"
                     required
                     value={newIncidentId}
                     onChange={(e) => setNewIncidentId(e.target.value)}
-                    className="w-full bg-[#18181B] border border-zinc-700 rounded-xl px-3 py-2 font-mono font-semibold text-white focus:outline-none focus:border-[#F97316]"
+                    className="w-full bg-[#232325] border border-white/[0.08] rounded-lg px-3 h-9 font-mono text-zinc-100 focus:outline-none focus:border-[#F97316]"
                   />
                 </div>
 
                 <div>
-                  <label className="block font-bold text-zinc-300 mb-1">Location Zone</label>
+                  <label className="block text-zinc-400 mb-1.5">Location zone</label>
                   <select
                     value={newLocation}
                     onChange={(e) => setNewLocation(e.target.value as ZoneCode)}
-                    className="w-full bg-[#18181B] border border-zinc-700 rounded-xl px-3 py-2 font-semibold text-white focus:outline-none focus:border-[#F97316]"
+                    className="w-full bg-[#232325] border border-white/[0.08] rounded-lg px-3 h-9 text-zinc-100 focus:outline-none focus:border-[#F97316]"
                   >
-                    <option value="HEL" className="bg-[#18181B]">
+                    <option value="HEL" className="bg-[#232325]">
                       HEL — Helsinki
                     </option>
-                    <option value="TAM" className="bg-[#18181B]">
+                    <option value="TAM" className="bg-[#232325]">
                       TAM — Tampere
                     </option>
-                    <option value="TUR" className="bg-[#18181B]">
+                    <option value="TUR" className="bg-[#232325]">
                       TUR — Turku
                     </option>
                   </select>
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-2 gap-4">
                 <div>
-                  <label className="block font-bold text-zinc-300 mb-1">Priority</label>
+                  <label className="block text-zinc-400 mb-1.5">Priority</label>
                   <select
                     value={newPriority}
                     onChange={(e) => setNewPriority(e.target.value as BackendPriority)}
-                    className="w-full bg-[#18181B] border border-zinc-700 rounded-xl px-3 py-2 font-semibold text-white focus:outline-none focus:border-[#F97316]"
+                    className="w-full bg-[#232325] border border-white/[0.08] rounded-lg px-3 h-9 text-zinc-100 focus:outline-none focus:border-[#F97316]"
                   >
-                    <option value="high" className="bg-[#18181B]">
+                    <option value="high" className="bg-[#232325]">
                       P1 — High (ALS)
                     </option>
-                    <option value="medium" className="bg-[#18181B]">
+                    <option value="medium" className="bg-[#232325]">
                       P2 — Medium
                     </option>
-                    <option value="low" className="bg-[#18181B]">
+                    <option value="low" className="bg-[#232325]">
                       P3 — Low
                     </option>
                   </select>
                 </div>
 
                 <div>
-                  <label className="block font-bold text-zinc-300 mb-1">Capability</label>
+                  <label className="block text-zinc-400 mb-1.5">Capability</label>
                   <select
                     value={newCapability}
                     onChange={(e) => setNewCapability(e.target.value as 'AUTO' | Capability)}
-                    className="w-full bg-[#18181B] border border-zinc-700 rounded-xl px-3 py-2 font-semibold text-white focus:outline-none focus:border-[#F97316]"
+                    className="w-full bg-[#232325] border border-white/[0.08] rounded-lg px-3 h-9 text-zinc-100 focus:outline-none focus:border-[#F97316]"
                   >
-                    <option value="AUTO" className="bg-[#18181B]">
+                    <option value="AUTO" className="bg-[#232325]">
                       Auto (by priority)
                     </option>
-                    <option value="BLS" className="bg-[#18181B]">
+                    <option value="BLS" className="bg-[#232325]">
                       BLS — Basic Life Support
                     </option>
-                    <option value="ALS" className="bg-[#18181B]">
+                    <option value="ALS" className="bg-[#232325]">
                       ALS — Advanced Life Support
                     </option>
                   </select>
@@ -2566,33 +3371,33 @@ export default function App() {
               </div>
 
               <div>
-                <label className="block font-bold text-zinc-300 mb-1">Incident Description / Type</label>
+                <label className="block text-zinc-400 mb-1.5">Incident description / type</label>
                 <input
                   type="text"
                   placeholder="e.g. Cardiac arrest, Kamppi"
                   value={newIncidentType}
                   onChange={(e) => setNewIncidentType(e.target.value)}
-                  className="w-full bg-[#18181B] border border-zinc-700 rounded-xl px-3 py-2 font-semibold text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#F97316]"
+                  className="w-full bg-[#232325] border border-white/[0.08] rounded-lg px-3 h-9 text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-[#F97316]"
                 />
               </div>
 
               <div>
-                <label className="block font-bold text-zinc-300 mb-1">
-                  Target Node (test Follower 307 redirect)
+                <label className="block text-zinc-400 mb-1.5">
+                  Target node (test follower 307 redirect)
                 </label>
                 <select
                   value={newTargetNode}
                   onChange={(e) => setNewTargetNode(e.target.value)}
-                  className="w-full bg-[#18181B] border border-zinc-700 rounded-xl px-3 py-2 font-semibold text-white focus:outline-none focus:border-[#F97316]"
+                  className="w-full bg-[#232325] border border-white/[0.08] rounded-lg px-3 h-9 text-zinc-100 focus:outline-none focus:border-[#F97316]"
                 >
-                  <option value="AUTO" className="bg-[#18181B]">
-                    Auto (Route to Current Leader)
+                  <option value="AUTO" className="bg-[#232325]">
+                    Auto (route to current leader)
                   </option>
                   {nodesList.map((n) => {
                     const roleTag =
                       !n.reachable || !n.status || n.status.crashed ? 'Offline' : n.status.role;
                     return (
-                      <option key={n.id} value={n.id} className="bg-[#18181B]">
+                      <option key={n.id} value={n.id} className="bg-[#232325]">
                         {n.label} Server ({roleTag})
                       </option>
                     );
@@ -2604,14 +3409,14 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setDispatchModalOpen(false)}
-                  className="px-4 py-2 rounded-full border border-zinc-700 text-zinc-300 font-semibold hover:bg-zinc-800 cursor-pointer"
+                  className="px-4 h-9 rounded-lg border border-white/[0.08] bg-[#232325] text-zinc-100 font-medium hover:bg-[#2a2a2d] cursor-pointer transition-colors"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={dispatchSubmitting}
-                  className="px-5 py-2 rounded-full bg-[#F97316] disabled:opacity-50 text-black font-bold hover:bg-[#EA580C] cursor-pointer"
+                  className="px-4 h-9 rounded-lg bg-[#F97316] disabled:opacity-50 text-black font-medium hover:bg-[#EA580C] cursor-pointer transition-colors"
                 >
                   {dispatchSubmitting ? 'Committing…' : 'Confirm Dispatch'}
                 </button>
@@ -2623,57 +3428,57 @@ export default function App() {
 
       {/* 2. Update / Release Active Request Modal (POST /cluster/release) */}
       {updateModalRequest && (
-        <div className="fixed inset-0 bg-black/75 backdrop-blur-[2px] flex items-center justify-center p-4 z-50">
-          <div className="bg-[#111113] rounded-2xl border border-zinc-800 shadow-2xl max-w-md w-full p-5 text-zinc-100">
-            <div className="flex items-center justify-between pb-3 border-b border-zinc-800">
-              <h3 className="text-base font-extrabold text-white">
+        <div className="fixed inset-0 bg-black/60 flex items-center justify-center p-4 z-50">
+          <div className="bg-[#19191b] rounded-2xl border border-white/[0.08] shadow-[0_8px_24px_rgba(0,0,0,0.4)] max-w-md w-full p-6 text-zinc-100">
+            <div className="flex items-center justify-between pb-4 border-b border-white/[0.08]">
+              <h3 className="text-[15px] font-medium text-zinc-100">
                 Update Request {updateModalRequest.id}
               </h3>
               <button
                 type="button"
                 onClick={() => setUpdateModalRequest(null)}
-                className="text-zinc-400 hover:text-zinc-200 cursor-pointer"
+                className="text-zinc-400 hover:text-zinc-100 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="mt-4 space-y-4 text-xs">
-              <div className="bg-[#18181B] p-3 rounded-xl space-y-1.5 border border-zinc-800">
+            <div className="mt-5 space-y-4 text-[13px]">
+              <div className="bg-[#0f0f10] p-4 rounded-xl space-y-2 border border-white/[0.06]">
                 <div>
                   <span className="text-zinc-400">Incident:</span>{' '}
-                  <strong className="text-white">{updateModalRequest.incidentType}</strong>
+                  <strong className="font-medium text-zinc-100">{updateModalRequest.incidentType}</strong>
                 </div>
                 <div>
                   <span className="text-zinc-400">Location:</span>{' '}
-                  <strong className="text-white">{updateModalRequest.locationLabel}</strong>
+                  <strong className="font-medium text-zinc-100">{updateModalRequest.locationLabel}</strong>
                 </div>
                 <div>
-                  <span className="text-zinc-400">Assigned Unit:</span>{' '}
-                  <strong className="text-[#FB923C]">{updateModalRequest.assignedUnit}</strong>
+                  <span className="text-zinc-400">Assigned unit:</span>{' '}
+                  <strong className="font-medium text-zinc-100">{updateModalRequest.assignedUnit}</strong>
                   {updateModalRequest.etaMinutes !== null && (
                     <span className="text-zinc-400"> · ETA {updateModalRequest.etaMinutes} min</span>
                   )}
                 </div>
-                <div className="text-[11px] text-zinc-400 pt-1 border-t border-zinc-800">
+                <div className="text-xs text-zinc-500 pt-2 border-t border-white/[0.06]">
                   {updateModalRequest.reason}
                 </div>
               </div>
 
               <div>
-                <label className="block font-bold text-zinc-300 mb-1.5">
-                  Target Node (optional redirect test)
+                <label className="block text-zinc-400 mb-1.5">
+                  Target node (optional redirect test)
                 </label>
                 <select
                   value={updateTargetNode}
                   onChange={(e) => setUpdateTargetNode(e.target.value)}
-                  className="w-full bg-[#18181B] border border-zinc-700 rounded-xl px-3 py-2 font-semibold text-white focus:outline-none focus:border-[#F97316]"
+                  className="w-full bg-[#232325] border border-white/[0.08] rounded-lg px-3 h-9 text-zinc-100 focus:outline-none focus:border-[#F97316]"
                 >
-                  <option value="AUTO" className="bg-[#18181B]">
-                    Auto (Route to Current Leader)
+                  <option value="AUTO" className="bg-[#232325]">
+                    Auto (route to current leader)
                   </option>
                   {nodesList.map((n) => (
-                    <option key={n.id} value={n.id} className="bg-[#18181B]">
+                    <option key={n.id} value={n.id} className="bg-[#232325]">
                       {n.label} Server ({!n.reachable || n.status?.crashed ? 'Offline' : n.status?.role})
                     </option>
                   ))}
@@ -2684,7 +3489,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setUpdateModalRequest(null)}
-                  className="px-4 py-2 rounded-full border border-zinc-700 text-zinc-300 font-semibold hover:bg-zinc-800 cursor-pointer"
+                  className="px-4 h-9 rounded-lg border border-white/[0.08] bg-[#232325] text-zinc-100 font-medium hover:bg-[#2a2a2d] cursor-pointer transition-colors"
                 >
                   Cancel
                 </button>
@@ -2700,9 +3505,9 @@ export default function App() {
                       follow_redirects: true,
                     });
                   }}
-                  className="px-5 py-2 rounded-full bg-[#F97316] disabled:opacity-50 text-black font-bold hover:bg-[#EA580C] cursor-pointer"
+                  className="px-4 h-9 rounded-lg bg-[#F97316] disabled:opacity-50 text-black font-medium hover:bg-[#EA580C] cursor-pointer transition-colors"
                 >
-                  {releaseSubmitting ? 'Releasing…' : 'Complete & Release Unit'}
+                  {releaseSubmitting ? 'Releasing…' : 'Complete & release unit'}
                 </button>
               </div>
             </div>
@@ -2712,56 +3517,56 @@ export default function App() {
 
       {/* 3. View Request Details Modal */}
       {viewModalRequest && (
-        <div className="fixed inset-0 bg-black/75 backdrop-blur-[2px] flex items-center justify-center p-4 z-50">
-          <div className="bg-[#111113] rounded-2xl border border-zinc-800 shadow-2xl max-w-md w-full p-5 text-zinc-100">
-            <div className="flex items-center justify-between pb-3 border-b border-zinc-800">
-              <h3 className="text-base font-extrabold text-white">
-                Request Details · {viewModalRequest.id}
+        <div className="fixed inset-0 bg-black/60 flex items-center justify-center p-4 z-50">
+          <div className="bg-[#19191b] rounded-2xl border border-white/[0.08] shadow-[0_8px_24px_rgba(0,0,0,0.4)] max-w-md w-full p-6 text-zinc-100">
+            <div className="flex items-center justify-between pb-4 border-b border-white/[0.08]">
+              <h3 className="text-[15px] font-medium text-zinc-100">
+                Request details · {viewModalRequest.id}
               </h3>
               <button
                 type="button"
                 onClick={() => setViewModalRequest(null)}
-                className="text-zinc-400 hover:text-zinc-200 cursor-pointer"
+                className="text-zinc-400 hover:text-zinc-100 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="mt-4 space-y-2.5 text-xs">
-              <div className="flex justify-between py-1.5 border-b border-zinc-800">
-                <span className="text-zinc-400">Incident / Type</span>
-                <span className="font-bold text-white text-right">{viewModalRequest.incidentType}</span>
+            <div className="mt-5 space-y-2.5 text-[13px]">
+              <div className="flex justify-between gap-4 py-2 border-b border-white/[0.06]">
+                <span className="text-zinc-400">Incident / type</span>
+                <span className="font-medium text-zinc-100 text-right">{viewModalRequest.incidentType}</span>
               </div>
-              <div className="flex justify-between py-1.5 border-b border-zinc-800">
-                <span className="text-zinc-400">Location Zone</span>
-                <span className="font-bold text-white">{viewModalRequest.locationLabel}</span>
+              <div className="flex justify-between gap-4 py-2 border-b border-white/[0.06]">
+                <span className="text-zinc-400">Location zone</span>
+                <span className="font-medium text-zinc-100">{viewModalRequest.locationLabel}</span>
               </div>
-              <div className="flex justify-between py-1.5 border-b border-zinc-800">
-                <span className="text-zinc-400">Priority / Capability</span>
-                <span className="font-bold text-[#FB923C]">
+              <div className="flex justify-between gap-4 py-2 border-b border-white/[0.06]">
+                <span className="text-zinc-400">Priority / capability</span>
+                <span className="font-medium text-zinc-100">
                   {viewModalRequest.priority} · {viewModalRequest.requiredCapability}
                 </span>
               </div>
-              <div className="flex justify-between py-1.5 border-b border-zinc-800">
+              <div className="flex justify-between gap-4 py-2 border-b border-white/[0.06]">
                 <span className="text-zinc-400">Status</span>
                 <span
-                  className={`font-bold ${
-                    viewModalRequest.status === 'Completed' ? 'text-emerald-400' : 'text-[#FB923C]'
+                  className={`font-medium ${
+                    viewModalRequest.status === 'Completed' ? 'text-[#4cc38a]' : 'text-[#F97316]'
                   }`}
                 >
                   {viewModalRequest.status}
                 </span>
               </div>
-              <div className="flex justify-between py-1.5 border-b border-zinc-800">
-                <span className="text-zinc-400">Assigned Unit &amp; ETA</span>
-                <span className="font-bold text-white">
+              <div className="flex justify-between gap-4 py-2 border-b border-white/[0.06]">
+                <span className="text-zinc-400">Assigned unit &amp; ETA</span>
+                <span className="font-medium text-zinc-100">
                   {viewModalRequest.assignedUnit || '—'}
                   {viewModalRequest.etaMinutes !== null ? ` (${viewModalRequest.etaMinutes} min)` : ''}
                 </span>
               </div>
               <div className="pt-1.5">
-                <div className="text-zinc-400 mb-1">Deterministic Selection Reason</div>
-                <div className="bg-[#18181B] border border-zinc-800 rounded-xl p-2.5 font-mono text-[11px] text-zinc-300">
+                <div className="text-zinc-400 mb-1">Deterministic selection reason</div>
+                <div className="bg-[#0f0f10] border border-white/[0.06] rounded-lg p-3 font-mono text-xs text-zinc-400">
                   {viewModalRequest.reason}
                 </div>
               </div>
@@ -2781,7 +3586,7 @@ export default function App() {
                       follow_redirects: true,
                     });
                   }}
-                  className="px-4 py-2 rounded-full border border-[#F97316] text-[#FB923C] text-xs font-bold hover:bg-[#F97316]/15 cursor-pointer"
+                  className="px-4 h-9 rounded-lg border border-white/[0.08] bg-[#232325] text-zinc-100 text-[13px] font-medium hover:bg-[#2a2a2d] cursor-pointer transition-colors"
                 >
                   Release Unit
                 </button>
@@ -2789,7 +3594,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setViewModalRequest(null)}
-                className="px-5 py-2 rounded-full bg-[#F97316] text-black text-xs font-bold hover:bg-[#EA580C] cursor-pointer"
+                className="px-4 h-9 rounded-lg bg-[#F97316] text-black text-[13px] font-medium hover:bg-[#EA580C] cursor-pointer transition-colors"
               >
                 Close
               </button>
@@ -2800,38 +3605,38 @@ export default function App() {
 
       {/* 4. Manage Fleet Unit Modal */}
       {activeFleetActionUnit && (
-        <div className="fixed inset-0 bg-black/75 backdrop-blur-[2px] flex items-center justify-center p-4 z-50">
-          <div className="bg-[#111113] rounded-2xl border border-zinc-800 shadow-2xl max-w-sm w-full p-5 text-zinc-100">
-            <div className="flex items-center justify-between pb-3 border-b border-zinc-800">
-              <h3 className="text-base font-extrabold text-white">
+        <div className="fixed inset-0 bg-black/60 flex items-center justify-center p-4 z-50">
+          <div className="bg-[#19191b] rounded-2xl border border-white/[0.08] shadow-[0_8px_24px_rgba(0,0,0,0.4)] max-w-sm w-full p-6 text-zinc-100">
+            <div className="flex items-center justify-between pb-4 border-b border-white/[0.08]">
+              <h3 className="text-[15px] font-medium text-zinc-100">
                 Manage {activeFleetActionUnit.id}
               </h3>
               <button
                 type="button"
                 onClick={() => setActiveFleetActionUnit(null)}
-                className="text-zinc-400 hover:text-zinc-200 cursor-pointer"
+                className="text-zinc-400 hover:text-zinc-100 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="mt-4 space-y-3 text-xs">
-              <div className="bg-[#18181B] border border-zinc-800 rounded-xl p-3 space-y-1">
+            <div className="mt-5 space-y-3 text-[13px]">
+              <div className="bg-[#0f0f10] border border-white/[0.06] rounded-xl p-4 space-y-1.5">
                 <div className="text-zinc-400">
-                  Crew: <strong className="text-white">{activeFleetActionUnit.driver}</strong> /{' '}
+                  Crew: <strong className="font-medium text-zinc-100">{activeFleetActionUnit.driver}</strong> /{' '}
                   {activeFleetActionUnit.paramedic}
                 </div>
                 <div className="text-zinc-400">
-                  Equipment: <strong className="text-white">{activeFleetActionUnit.typeEquipment}</strong>
+                  Equipment: <strong className="font-medium text-zinc-100">{activeFleetActionUnit.typeEquipment}</strong>
                 </div>
                 <div className="text-zinc-400">
-                  Base Zone: <strong className="text-white">{activeFleetActionUnit.baseZone}</strong> ·
+                  Base zone: <strong className="font-medium text-zinc-100">{activeFleetActionUnit.baseZone}</strong> ·
                   Status:{' '}
                   <strong
                     className={
                       activeFleetActionUnit.status === 'Assigned'
-                        ? 'text-[#FB923C]'
-                        : 'text-emerald-400'
+                        ? 'text-[#F97316]'
+                        : 'text-[#4cc38a]'
                     }
                   >
                     {activeFleetActionUnit.status}
@@ -2839,8 +3644,8 @@ export default function App() {
                 </div>
                 {activeFleetActionUnit.assignedRequest && (
                   <div className="text-zinc-400">
-                    Active Incident:{' '}
-                    <strong className="text-[#FB923C]">{activeFleetActionUnit.assignedRequest}</strong>
+                    Active incident:{' '}
+                    <strong className="font-medium text-zinc-100">{activeFleetActionUnit.assignedRequest}</strong>
                   </div>
                 )}
               </div>
@@ -2856,7 +3661,7 @@ export default function App() {
                       follow_redirects: true,
                     })
                   }
-                  className="w-full py-2.5 rounded-full bg-[#F97316] hover:bg-[#EA580C] disabled:opacity-50 text-black font-bold text-xs cursor-pointer transition-colors"
+                  className="w-full h-10 rounded-lg bg-[#F97316] hover:bg-[#EA580C] disabled:opacity-50 text-black font-medium text-[13px] cursor-pointer transition-colors"
                 >
                   {releaseSubmitting === activeFleetActionUnit.id
                     ? 'Releasing via Raft…'
@@ -2871,7 +3676,7 @@ export default function App() {
                     setActiveFleetActionUnit(null);
                     openNewDispatchModal(zone, cap);
                   }}
-                  className="w-full py-2.5 rounded-full bg-[#F97316] hover:bg-[#EA580C] text-black font-bold text-xs cursor-pointer transition-colors"
+                  className="w-full h-10 rounded-lg bg-[#F97316] hover:bg-[#EA580C] text-black font-medium text-[13px] cursor-pointer transition-colors"
                 >
                   Dispatch Emergency to {ZONE_INFO[activeFleetActionUnit.baseZone]?.city || activeFleetActionUnit.baseZone} ({activeFleetActionUnit.baseZone})
                 </button>

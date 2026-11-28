@@ -141,8 +141,12 @@ export interface ResetClusterResponse {
   healed: string[];
   delay_reset: string[];
   released: string[];
+  cleared_incidents?: number;
+  reset_index?: number | null;
   errors: string[];
 }
+
+export type ResetResponse = ResetClusterResponse;
 
 export interface ApiResult<T> {
   httpStatus: number;
@@ -393,7 +397,7 @@ export class ClusterGatewayClient {
     if (payload.target_node) {
       cleanPayload.target_node = payload.target_node;
     }
-    return this.postWithFailover<ClusterWriteResponse>('/cluster/dispatch', cleanPayload, 7000);
+    return this.postWithFailover<ClusterWriteResponse>('/cluster/dispatch', cleanPayload, 8500);
   }
 
   async postRelease(

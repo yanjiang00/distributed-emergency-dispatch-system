@@ -11,7 +11,7 @@ This guide covers the **Distributed Emergency Dispatch System (DEDS)** runtime a
 Every `deds.node` process runs an `aiohttp` HTTP server that bundles three responsibilities on a single TCP port (`>1024`):
 
 1. **Raft Consensus & Client API** (`deds/raft.py`, `deds/messaging.py`, `deds/api.py`) — peer RPC (`POST /message`) and client commands (`POST /dispatch`, `POST /release`, `GET /state`).
-2. **Per-Node Observability & Fault Injection** (`deds/status.py`, `deds/admin.py`) — `GET /status`, `GET /events`, and `POST /admin/{crash,restart,link,delay}`.
+2. **Per-Node Observability & Fault Injection** (`deds/status.py`, `deds/admin.py`) — `GET /status`, `GET /events`, and `POST /admin/{crash,restart,link,delay,reset_state}`.
 3. **Embedded Web Console & Cluster Gateway** (`frontend/` built to `frontend/dist/`, `deds/cluster.py`) — serves the React + TypeScript + Vite single-page UI (`GET /`, `GET /assets/*`, plus legacy `GET /static/{path}`) and exposes `/cluster/*` aggregation/proxy endpoints on **every node**.
 
 Because every node embeds both the built static UI and the `/cluster/*` gateway, there is **no separate web server, reverse proxy, or single-point-of-failure coordinator process**. You can open the console on any node (`:8001`, `:8002`, or `:8003`) locally or on the 3 VMs.
@@ -58,7 +58,7 @@ flowchart LR
 | `POST /cluster/admin/{node_id}/{action}` | Executes locally or proxies `/admin/{crash,restart,link,delay}` to the target node (`502` JSON if the peer process is unreachable). |
 | `POST /cluster/admin/delay` | Broadcasts `{"ms": <int>}` delay to all reachable nodes. |
 | `POST /cluster/admin/heal` | Unblocks all blocked peer links across all reachable nodes. |
-| `POST /cluster/admin/reset` | Operational reset (preserves Raft WAL durability): restarts crashed reachable nodes, heals all links, resets delay to `0 ms`, waits briefly (`~3.0s`) for a leader, and releases all `BUSY` units. |
+| `POST /cluster/admin/reset` | Raft-consistent **Global Reset**: heals all blocked links, resets delay to `0 ms`, restarts crashed reachable nodes, waits for an active leader (up to `4.0s`), commits a Raft-replicated `RESET` log entry via `POST /admin/reset_state` (clearing `incidents` / Request Queue, old `requests` idempotency records, and resetting all 9 units to `AVAILABLE` at `base_zone`), and waits briefly (`~1.0s`) for active peers to apply `reset_index`. Returns `{ ok, restarted, healed, delay_reset, released, cleared_incidents, reset_index, errors }`. |
 
 ### Why a Decoupled Management HTTP Client Matters
 
@@ -148,9 +148,19 @@ npm run dev
 
 Vite serves the UI with hot reload on `http://localhost:3000/` and proxies `/cluster/*` (along with `/status`, `/events`, `/dispatch`, `/release`, `/state`, and `/admin`) to `http://127.0.0.1:8001`. For normal demos and VM deployments, use the built `frontend/dist/` served directly by `deds.node`.
 
-### Running Demo Scenarios & Operational Reset
+### Running Demo Scenarios & Global Reset
 
-In a second terminal (while `run_local_cluster.py` is running), you can trigger fault injections directly in the Web Console (**Cluster Status** node circles, `Cut`/`Heal` edge scissors, **`Heal Links`**, and **`Reset Cluster`**) or drive Scenarios **A–E** from the CLI:
+In the Web Console header, the **`Demo Scenarios ▾`** dropdown provides one-click live orchestration for Scenarios **A–E** and **`Global Reset`** with a concurrency lock (`Running <X>…` / `Resetting…`) and live step-by-step progress & summary toasts:
+- **Simulate**:
+  - `A · Race Condition` — occupies `TAM` and `TUR` ALS units, then races two concurrent `HEL` high-priority dispatches across Leader + Follower (`1×200` + `1×409`).
+  - `B · Crash Leader` — crashes the active Leader, waits for a replacement Leader election (`term + 1`), and commits a live failover dispatch.
+  - `D · Partition Leader (2+1)` — isolates the current Leader, commits a dispatch on the majority side (`200`), and confirms an isolated minority write times out (`504`).
+- **Recover & Reset**:
+  - `C · Restart Crashed Nodes` — restarts crashed nodes and waits for WAL catch-up to the Leader's `commit_index`.
+  - `E · Heal Partition` — restores blocked links, forces the stale Leader to step down, and verifies all nodes converge on a single `commit_index`.
+  - `Global Reset` — invokes `POST /cluster/admin/reset` (shared with Section 2's `Reset Cluster` button), clears the UI Request Queue and displayed Technical Event Log, and resets incident numbering back to `INC-001`.
+
+You can also trigger fault injections directly via **Cluster Status** node circles and `Cut`/`Heal` edge scissors, or drive Scenarios **A–E** from the CLI in a second terminal:
 
 ```sh
 uv run python scripts/demo_scenarios.py status
@@ -161,9 +171,9 @@ uv run python scripts/demo_scenarios.py reset    # release all busy units
 
 For 4- or 5-node local clusters, pass `--config config.local.4.json` or `--config config.local.5.json` to `demo_scenarios.py`.
 
-**Operational reset vs. clean-slate wipe**:
-- **Web Console `Reset Cluster` button** (`POST /cluster/admin/reset`) restarts crashed reachable nodes, heals all blocked links, resets artificial delay to `0 ms`, and releases all `BUSY` ambulances — **preserving Raft WAL durability** (term and log history remain intact).
-- **Full clean-slate reset** (only when all nodes are stopped):
+**Raft-replicated `Global Reset` vs. hard disk wipe**:
+- **Web Console `Global Reset` / `Reset Cluster`** (`POST /cluster/admin/reset` -> `POST /admin/reset_state`): heals all links, resets artificial delay to `0 ms`, restarts crashed reachable nodes, and commits a Raft-replicated `RESET` command (`{"type": "RESET", "request_id": ...}`). Deterministically across all nodes, this clears the Request Queue (`incidents`), clears prior `requests` idempotency records, and resets all 9 units to `AVAILABLE` at `base_zone` (`idle_since: 0`). Because `RESET` is committed to the Raft WAL, the reset state **survives WAL replay on node restart** (`POST /admin/restart` or process restart).
+- **Optional hard disk wipe** (only when all nodes are stopped) to reset Raft `term` and `commit_index` back to `0` and clear `logs/<id>.jsonl`:
   ```sh
   rm -rf data/* logs/*
   ```
@@ -173,6 +183,16 @@ For 4- or 5-node local clusters, pass `--config config.local.4.json` or `--confi
 ## 4. Real 3-Server VM Deployment Guide (Step-by-Step)
 
 The course VMs (`svm-11.cs.helsinki.fi`, `svm-11-2.cs.helsinki.fi`, `svm-11-3.cs.helsinki.fi`) provide **no root access** and **no Docker**, and require unprivileged ports **`> 1024`**.
+
+### Verified 3-VM Inventory & `melkki` Jump-Host Workflow
+
+Live 3-VM deployment was verified over **eduVPN + `melkki` jump host** (`ssh -J melkki`, or `~/.ssh/config` host aliases `svm1`–`svm3` proxied via `melkki`):
+
+| Node ID | Hostname (`config.vm.json`) | Verified IP & Port | SSH Alias | Verified VM Environment |
+|---|---|---|---|---|
+| `helsinki` | `svm-11.cs.helsinki.fi` | `128.214.11.91:8001` | `svm1` | Independent local `ext4` disk, Python `3.10` + `.venv` `aiohttp`, prebuilt `frontend/dist/` |
+| `tampere` | `svm-11-2.cs.helsinki.fi` | `128.214.9.25:8002` | `svm2` | Independent local `ext4` disk, Python `3.10` + `.venv` `aiohttp`, prebuilt `frontend/dist/` |
+| `turku` | `svm-11-3.cs.helsinki.fi` | `128.214.9.26:8003` | `svm3` | Independent local `ext4` disk, Python `3.10` + `.venv` `aiohttp`, prebuilt `frontend/dist/` |
 
 Configured VM mappings:
 
@@ -184,32 +204,35 @@ Configured VM mappings:
 
 ### Step 1: Environment Setup & Prebuilt `frontend/dist/` Deployment
 
-Repeat Python environment setup on **`svm-11`**, **`svm-11-2`**, and **`svm-11-3`** (unless they share a network home directory — if home directories are shared, check `pwd` and `hostname`, then sync once and verify `python3 --version >= 3.9` on all three):
+Repeat Python environment setup on **`svm-11`** (`svm1`), **`svm-11-2`** (`svm2`), and **`svm-11-3`** (`svm3`) — each VM has an independent local `ext4` filesystem:
 
 ```sh
-# 1. Check Python version (must be >= 3.9)
+# 1. Connect via melkki jump host (or configured aliases svm1 / svm2 / svm3)
+ssh -J melkki <user>@svm-11.cs.helsinki.fi
+
+# 2. Check Python version (must be >= 3.9; verified on Python 3.10)
 python3 --version
 
-# 2. Clone or update the repository (or rsync from your laptop)
+# 3. Clone or update the repository (or rsync from your laptop via melkki)
 git clone <your-repo-url> distributed-emergency-dispatch-system
 cd distributed-emergency-dispatch-system
 
-# 3. Install Python dependencies with uv (recommended)
+# 4. Install Python dependencies (uv or .venv)
 uv sync
 ```
 
 > [!TIP]
-> **Zero Node.js required on the VMs**: The course VMs (`svm-11*`) only guarantee Python `>= 3.9` + `aiohttp` and may not have Node.js installed. Build `frontend/dist/` **once on your laptop** and copy it to the VMs:
+> **Zero Node.js required on the VMs**: The course VMs (`svm-11*`) only require Python `>= 3.9` + `aiohttp` (verified with Python `3.10` + `.venv` `aiohttp`) and need **no Node.js**. Build `frontend/dist/` **once on your laptop** and copy it to all 3 VMs via `melkki` (or `svm1`/`svm2`/`svm3`):
 > ```sh
 > # On your laptop:
 > cd frontend && npm ci && npm run build && cd ..
 >
-> # Copy built static bundle to each VM (or once if VMs share an NFS home directory):
-> scp -r frontend/dist <user>@svm-11.cs.helsinki.fi:<repo>/frontend/
-> scp -r frontend/dist <user>@svm-11-2.cs.helsinki.fi:<repo>/frontend/
-> scp -r frontend/dist <user>@svm-11-3.cs.helsinki.fi:<repo>/frontend/
-> # Or with rsync:
-> # rsync -avz frontend/dist/ <user>@svm-11.cs.helsinki.fi:<repo>/frontend/dist/
+> # Copy built static bundle to each VM via melkki jump host:
+> scp -r -J melkki frontend/dist <user>@svm-11.cs.helsinki.fi:~/distributed-emergency-dispatch-system/frontend/
+> scp -r -J melkki frontend/dist <user>@svm-11-2.cs.helsinki.fi:~/distributed-emergency-dispatch-system/frontend/
+> scp -r -J melkki frontend/dist <user>@svm-11-3.cs.helsinki.fi:~/distributed-emergency-dispatch-system/frontend/
+> # Or with rsync over SSH aliases:
+> # for h in svm1 svm2 svm3; do rsync -avz frontend/dist/ "$h":~/distributed-emergency-dispatch-system/frontend/dist/; done
 > ```
 > If Node.js *is* installed on a VM, you can alternatively run `cd frontend && npm ci && npm run build` directly there.
 
@@ -284,39 +307,27 @@ Each node stores durable state and structured logs relative to the working direc
 
 ### Step 3: Access the Web Console from Your Laptop
 
-#### Option A: Direct HTTP Access (Campus Network or University VPN)
+#### Option A: Verified 3-Port Jump-Host SSH Tunnel via `melkki` (Recommended)
 
-If your laptop can reach `svm-11*.cs.helsinki.fi:8001–8003` directly, open any VM in your browser:
+> [!IMPORTANT]
+> **Verified firewall behavior**: Direct browser/HTTP traffic from a laptop on **eduVPN** to `svm-11*.cs.helsinki.fi:8001–8003` is **blocked by firewall** (`curl: (7) Couldn't connect to server`), whereas SSH via `melkki` reaches all three VMs on the internal campus network.
 
-- `http://svm-11.cs.helsinki.fi:8001/`
-- `http://svm-11-2.cs.helsinki.fi:8002/`
-- `http://svm-11-3.cs.helsinki.fi:8003/`
-
-If the VM you opened goes down (`kill -9`), the browser automatically probes cached peer URLs (`nodes[].url`) and fails over to a surviving VM via CORS (or you can manually target a specific node gateway with `?api=http://svm-11-2.cs.helsinki.fi:8002`).
-
-#### Option B: Single SSH Port-Forward (Off-Campus / Firewall Restricted)
-
-Open a single SSH tunnel from your laptop to `svm-11`:
+Start a single persistent **3-port SSH tunnel** through `melkki` in a dedicated terminal on your laptop:
 
 ```sh
-ssh -N -L 8001:localhost:8001 <user>@svm-11.cs.helsinki.fi
+ssh -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -N -L 8001:svm-11.cs.helsinki.fi:8001 -L 8002:svm-11-2.cs.helsinki.fi:8002 -L 8003:svm-11-3.cs.helsinki.fi:8003 melkki
 ```
 
-Then open in your browser:
+Then open any node directly in your browser:
+- `http://127.0.0.1:8001/` — connects directly to **`helsinki`** (`svm-11.cs.helsinki.fi:8001`)
+- `http://127.0.0.1:8002/` — connects directly to **`tampere`** (`svm-11-2.cs.helsinki.fi:8002`)
+- `http://127.0.0.1:8003/` — connects directly to **`turku`** (`svm-11-3.cs.helsinki.fi:8003`)
 
-```text
-http://localhost:8001/
-```
+Each URL connects directly to the corresponding real VM's HTTP server while its `/cluster/*` gateway aggregates all 3 VMs over the internal campus network. If you take down `svm-11` (`kill -9`) during a real-VM failure test, you can immediately switch browser tabs to `http://127.0.0.1:8002/` or `http://127.0.0.1:8003/` without restarting your tunnel.
 
-All peer metrics, events, dispatches, and fault injections are fetched server-side by `svm-11` over the internal VM network and served through that single tunnel.
+#### Option B: Direct HTTP Access (If Unblocked on Internal Campus Network)
 
-**If `svm-11` itself crashes during a real-VM failure test**:
-1. The Web Console displays the **3-server peer failover banner** listing surviving peer URLs and noting the entry tunnel is unreachable.
-2. Start a tunnel to a surviving VM in your laptop terminal:
-   ```sh
-   ssh -N -L 8002:localhost:8002 <user>@svm-11-2.cs.helsinki.fi
-   ```
-3. Open `http://localhost:8002/` in your browser (or keep multiple tunnels `-L 8001:localhost:8001` / `-L 8002:svm-11-2.cs.helsinki.fi:8002` via `svm-11-3`).
+If your browser is on a campus host where `svm-11*.cs.helsinki.fi:8001–8003` is not firewalled, you can open `http://svm-11.cs.helsinki.fi:8001/`, `http://svm-11-2.cs.helsinki.fi:8002/`, or `http://svm-11-3.cs.helsinki.fi:8003/` directly (with automatic browser peer failover via CORS, or `?api=http://svm-11-2.cs.helsinki.fi:8002`).
 
 ---
 
@@ -334,7 +345,8 @@ All peer metrics, events, dispatches, and fault injections are fetched server-si
    - `"leaders"` has length `1` and `"leader_id"` is non-null.
 
 2. **Web Console visual & interactive walkthrough**:
-   Open `http://localhost:8001/` (or `http://svm-11.cs.helsinki.fi:8001/`, optionally with `?api=<url>`) and verify the 4-section **Distributed Ambulance Dispatch System** console:
+   Open `http://127.0.0.1:8001/` (via the 3-port `melkki` tunnel, or `:8002/` / `:8003/`, optionally with `?api=<url>`) and verify the 4-section **Distributed Ambulance Dispatch System** console:
+   - **Header Controls**: **`Demo Scenarios ▾`** dropdown (Simulate: `A · Race Condition`, `B · Crash Leader`, `D · Partition Leader (2+1)`; Recover & Reset: `C · Restart Crashed Nodes`, `E · Heal Partition`, `Global Reset`) and **`Region`** dropdown (`All Regions` vs `Helsinki (HEL)` / `Tampere (TAM)` / `Turku (TUR)` — filters the top KPI cards from `9` total units down to `3` per individual region, along with Request Queue and Fleet Management rows).
    - **Section 1 — Dispatcher Operations Console**: 4 KPI cards (`Total Ambulances`, `Available`, `Assigned / En Route`, `Active Requests`) and the Request Queue (`All`, `Pending`, `In Progress`, `Completed` tabs, search, `+ New Dispatch` modal with `location`, `priority`, `required_capability`, `incident_type`, and optional `target_node` selector for testing follower `307` redirects, plus `Update`/`View` actions).
    - **Section 2 — Cluster Status & Technical Event Log**:
      - **Cluster Status**: Live SVG topology (`helsinki`, `tampere`, `turku`, or 4/5-node layout) with radial election countdown rings, leader indicator, animated heartbeat/reply/vote pulses, `Current Term` & `Commit Index`, Server/Region table, click-to-crash/restart on server circles, midpoint `Cut`/`Heal` scissor buttons on edges, and `Heal Links` / `Reset Cluster` controls.
@@ -342,7 +354,7 @@ All peer metrics, events, dispatches, and fault injections are fetched server-si
    - **Section 3 — Ambulance Fleet Management**: All 9 live Raft units (`HEL-AMB-1..3`, `TAM-AMB-1..3`, `TUR-AMB-1..3` with `BLS`/`ALS` capabilities), station/status filters, `+ Dispatch Ambulance`, and `Manage` actions.
    - **Section 4 — Shared Record: Rescue Units & Latest Requests**: Live unit cards (`Back` releases an assigned unit via `/cluster/release`; clicking an `Available` card opens dispatch prefilled for that zone) alongside `Latest Requests`.
 
-3. **Scenarios A–E walkthrough** (Cluster Status controls or CLI):
+3. **Scenarios A–E & Global Reset walkthrough** (Header **`Demo Scenarios ▾`** dropdown, Cluster Status controls, or CLI):
    ```sh
    uv run python scripts/demo_scenarios.py --config config.vm.json all
    ```
@@ -351,6 +363,7 @@ All peer metrics, events, dispatches, and fault injections are fetched server-si
    - **C (Restart)**: Click the crashed server circle again (or run Scenario C); node restarts from WAL and catches up to `commit_index`.
    - **D (Partition)**: Click `Cut` scissors on the leader's links (or run Scenario D); edges show cut state, majority elects a new leader, and targeting the isolated leader returns `504` (with one-click retry using the same `request_id`).
    - **E (Heal)**: Click `Heal` scissors or **`Heal Links`** (or run Scenario E); old leader steps down, uncommitted entry is removed, and all commit indexes match.
+   - **Global Reset**: Click **`Global Reset`** in `Demo Scenarios ▾` (or **`Reset Cluster`** in Section 2); heals links, resets delay to `0 ms`, restarts crashed nodes, commits a Raft `RESET` entry via `POST /admin/reset_state`, clears the Request Queue and Technical Event Log, and resets all 9 units to `AVAILABLE` across all nodes (surviving WAL replay on restart).
 
 4. **Real process crash & WAL durability check**:
    - Dispatch an incident via `+ New Dispatch` and note `commit_index` and assigned unit.
@@ -364,13 +377,21 @@ All peer metrics, events, dispatches, and fault injections are fetched server-si
 
 ### Clean Stop & Cleanup
 
-Stop each node cleanly (`Ctrl+C` in foreground/`tmux`, or `pkill -f "deds.node --id"` on each VM):
+Stop each node cleanly (`Ctrl+C` in foreground/`tmux`, or `pkill -f "deds\.node"` on each VM) and verify zero running `deds.node` processes remain:
 
 ```sh
-pkill -f "deds.node"
+# On a single VM:
+pkill -f "deds\.node" || true
+pgrep -af "deds\.node" || echo STOPPED
+
+# Across all 3 VMs from your laptop (via svm1/svm2/svm3 or ssh -J melkki):
+for h in svm1 svm2 svm3; do
+  echo "=== $h ==="
+  ssh -o BatchMode=yes -o ConnectTimeout=8 "$h" 'pkill -f "deds\.node" || true; sleep 0.3; pgrep -af "deds\.node" || echo STOPPED'
+done
 ```
 
-To wipe persisted Raft logs and event logs before a completely fresh test run (only while nodes are stopped):
+For a clean state reset while keeping Raft nodes running, use **Global Reset** in the UI (`POST /cluster/admin/reset` -> Raft `RESET`). To wipe persisted Raft WALs (`term`/`commit_index` back to `0`) and event logs before a completely fresh test run (only while nodes are stopped):
 
 ```sh
 rm -rf data/* logs/*
@@ -383,7 +404,7 @@ rm -rf data/* logs/*
 | `GET /` returns `503` mentioning `frontend/dist` | The React/Vite production bundle has not been built (or was not copied to the VM). | Build on your laptop (`cd frontend && npm ci && npm run build`) and copy `frontend/dist/` to `<repo>/frontend/` on each VM via `scp -r` or `rsync`. |
 | `OSError: [Errno 98] Address already in use` | A previous `deds.node` process is still listening on `:8001`–`:8005` (or another user took the port). | Find and stop your old process (`pgrep -af deds.node` -> `kill <pid>`), or switch to free ports `>1024` consistently in `config.vm.json` on all 3 VMs. |
 | Nodes start, but `reachable_count: 1` and election loops forever | Firewall blocking inter-VM TCP ports, wrong hostname in `--config`, or other VMs not started yet. | Confirm all VMs were started with `--config config.vm.json` (not `config.json` / `config.local.json`), and test reachability from `svm-11`: `curl -s http://svm-11-2.cs.helsinki.fi:8002/status`. |
-| Browser fails to load `http://svm-11.cs.helsinki.fi:8001/` from off-campus | University firewall blocks direct inbound HTTP ports from outside campus/VPN. | Connect to the university VPN or use Option B (`ssh -N -L 8001:localhost:8001 <user>@svm-11.cs.helsinki.fi`) and open `http://localhost:8001/`. |
+| Browser fails to load `http://svm-11.cs.helsinki.fi:8001/` (even over eduVPN) | University firewall blocks direct inbound HTTP ports `8001–8003` from outside campus. | Use the verified 3-port `melkki` jump-host tunnel (`ssh -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -N -L 8001:svm-11.cs.helsinki.fi:8001 -L 8002:svm-11-2.cs.helsinki.fi:8002 -L 8003:svm-11-3.cs.helsinki.fi:8003 melkki`) and open `http://127.0.0.1:8001/` (`:8002/`, `:8003/`). |
 | Node crashes or behaves inconsistently after changing cluster size (3 -> 5 nodes) | Stale WAL in `data/<id>/` from an earlier cluster topology or mismatched config files across VMs. | Stop all nodes, verify every VM uses the identical `--config` file, clear `data/*` when switching cluster sizes, and restart. |
 | `POST /dispatch` returns `503` or `504` | `503`: cluster has no known leader (quorum lost or election in progress). `504`: leader timed out (`2.0s`) waiting for majority ACKs (e.g., isolated minority). | Check `/cluster/status` for `quorum_available` and `leader_id`. For `504`, safely retry with the **exact same `request_id`** (idempotency guarantees no double dispatch). |
 | `POST /dispatch` returns `307` in `curl` | Request hit a follower directly (not via `/cluster/dispatch`). | Use `curl -L` to follow the `Location` header, or post to `/cluster/dispatch` which follows `307` server-side. |
