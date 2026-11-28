@@ -4,7 +4,7 @@ A distributed systems prototype in which regional dispatch centres share a repli
 
 ## Project status
 
-Implemented in Python 3 (`asyncio` + `aiohttp`) through M9: messaging and structured JSON-lines logging (M1), Raft leader election (M2), log replication (M3), disk WAL persistence and recovery (M4), deterministic dispatch state machine with automatic unit selection (M5), the client HTTP API (M6), per-node status and event stream (M7), fault injection with demo scenarios A to E (M8), and cluster size scaling for 3, 4, and 5 nodes (M9). Automated fault testing (M10) and VM benchmarks (M11) are in progress.
+Implemented in Python 3 (`asyncio` + `aiohttp`) through M11: messaging and structured JSON-lines logging (M1), Raft leader election (M2), log replication (M3), disk WAL persistence and recovery (M4), deterministic dispatch state machine with automatic unit selection (M5), the client HTTP API (M6), per-node status and event stream (M7), fault injection with demo scenarios A to E (M8), cluster size scaling for 3, 4, and 5 nodes (M9), randomized fault testing (M10), and the benchmark tool (M11). Scenarios A to E have been run on the three course VMs with 3 and 5 nodes; the VM benchmark measurements for the report are pending.
 
 See [REQUIREMENTS.md](REQUIREMENTS.md) for the complete requirement matrix, acceptance evidence, implementation order, performance experiments, and course deliverables.
 
@@ -143,8 +143,48 @@ uv run python scripts/run_local_cluster.py --config config.local.5.json
 uv run python scripts/demo_scenarios.py --config config.local.5.json status
 ```
 
-On the three course VMs, `config.vm.4.json` adds `oulu` on `svm-11:8004`, and `config.vm.5.json` also adds `espoo` on `svm-11-2:8005`. Start each node with its matching config, for example:
+On the three course VMs, `config.vm.4.json` adds `oulu` on `svm-11:8004`, and `config.vm.5.json` also adds `espoo` on `svm-11-2:8005`. Start each node with its matching config. The VMs have no `uv` and no root access, so create a virtual environment once per home directory (svm-11 and svm-11-2 share one home; svm-11-3 has its own) and run the nodes with it:
 
 ```sh
-uv run python -m deds.node --id oulu --config config.vm.5.json --data-dir data/oulu
+cd ~/distributed-emergency-dispatch-system
+python3 -m venv .venv && .venv/bin/pip install aiohttp          # once per home directory
+.venv/bin/python -m deds.node --id oulu --config config.vm.5.json
 ```
+
+All VMs show `svm-11` in the shell prompt; check `hostname -I` before starting a node (svm-11 = 128.214.11.91, svm-11-2 = 128.214.9.25, svm-11-3 = 128.214.9.26). With `config.vm.5.json`, svm-11 runs `helsinki` and `oulu`, svm-11-2 runs `tampere` and `espoo`, and svm-11-3 runs `turku`. Because two nodes share a VM, the 5-node cluster tolerates the loss of any 2 nodes, but at machine level only the loss of one VM.
+
+### Randomized fault testing (M10)
+
+`tests/test_random_faults.py` runs a cluster in-process and, for a fixed number of steps, injects a random fault (crash, restart, block or unblock a link) and then sends a batch of concurrent dispatch/release requests to random nodes. Crashes stay within what the cluster tolerates (1 of 3, 2 of 5); link cuts can still put nodes in a minority. After every step and again after healing, the test checks:
+
+- **Election safety**: at most one leader per term (read from every node's `elected_leader` log events)
+- **Log matching**: committed log prefixes are identical on all nodes
+- **No double assignment**: no unit is in two `ASSIGNED` incidents, and units and incidents point at each other
+- **Convergence**: after healing, every node has the same log, fleet and incidents
+- **Durability**: every request that received `200` is still in the replicated state
+
+Runs use fixed seeds (3 runs with 3 nodes, 2 with 5 nodes), so a failure can be reproduced. They are part of the normal test suite:
+
+```sh
+uv run pytest tests/test_random_faults.py -v
+```
+
+### Performance evaluation (M11)
+
+With a cluster running, `scripts/benchmark.py` measures commit latency, throughput and failover time and checks the assignment invariants after each run:
+
+```sh
+uv run python scripts/benchmark.py --config config.local.json           # locally
+.venv/bin/python scripts/benchmark.py --config config.vm.json           # on a VM, 3 nodes
+.venv/bin/python scripts/benchmark.py --config config.vm.5.json         # on a VM, 5 nodes
+```
+
+| Workload | What is measured |
+|---|---|
+| `healthy` | 10, 50 and 100 assignment requests (3 repeats each) with all nodes up |
+| `follower_down` | the same with one follower crashed |
+| `failover` | the leader is crashed; time until a new leader appears and until the first new commit succeeds (5 trials) |
+
+Each assignment is a `POST /dispatch` sent straight to the leader. Its latency is the client time (`time.monotonic`) until the committed reply. After a successful dispatch the same client releases the unit again, so the 9-unit fleet never runs out; the release is not part of the latency but is part of the wall time used for throughput. Replies are counted separately as success (`200`), rejected (`409`), unknown outcome (`504` or client timeout) and error. Options: `--requests`, `--repeats`, `--concurrency` (1 to 9), `--failover-trials`, `--skip-follower-down`, `--skip-failover`.
+
+Each run saves `results/benchmark-<config>-<time>.json` (environment, settings and all raw latencies) and appends one line per run to `results/benchmark-summary.csv`. Only numbers measured on the course VMs go into the report.
