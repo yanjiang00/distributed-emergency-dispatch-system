@@ -20,11 +20,15 @@ def main() -> None:
     args = parser.parse_args()
 
     with open(args.config) as f:
-        nodes = list(json.load(f)["nodes"])
+        nodes_cfg = json.load(f)["nodes"]
+    nodes = list(nodes_cfg)
 
     procs = []
     print("=" * 60)
     print(f"Starting {len(nodes)} DEDS Raft nodes locally ({', '.join(nodes)}) using {args.config}...")
+    print("Console UI (open any node in your browser):")
+    for node_id, info in nodes_cfg.items():
+        print(f"  {node_id:<10} http://{info['host']}:{info['port']}/")
     print("Press Ctrl+C to stop the cluster.")
     print("=" * 60)
 

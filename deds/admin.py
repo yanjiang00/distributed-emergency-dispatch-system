@@ -24,8 +24,12 @@ from deds.messaging import Transport
 from deds.raft import RaftNode
 from deds.state import StateMachine
 
-# Paths that keep working while the node is crashed, so we can still watch and restart it
-ALWAYS_ON_PATHS = ("/status", "/events", "/admin/")
+# Paths that keep working while the node is crashed, so we can still watch, serve UI, and restart it
+ALWAYS_ON_PREFIXES = ("/status", "/events", "/admin/", "/cluster/", "/static/", "/assets/")
+
+
+def is_always_on_path(path: str) -> bool:
+    return path == "/" or path.startswith(ALWAYS_ON_PREFIXES)
 
 
 class AdminAPI:
@@ -53,21 +57,21 @@ class AdminAPI:
 
     @web.middleware
     async def reject_while_crashed(self, request: web.Request, handler):
-        if self.transport.crashed and not request.path.startswith(ALWAYS_ON_PATHS):
+        if self.transport.crashed and not is_always_on_path(request.path):
             return error_response(503, "node is crashed (fault injection)")
         return await handler(request)
 
-    async def crash(self, request: web.Request) -> web.Response:
+    async def do_crash(self) -> Tuple[int, dict]:
         if self.transport.crashed:
-            return error_response(409, "node is already crashed")
+            return 409, {"ok": False, "error": "node is already crashed"}
         self.transport.crashed = True
         await self.raft.stop()
         log_event(self.logger, "admin_crash", term=self.raft.current_term)
-        return web.json_response({"ok": True, "crashed": True})
+        return 200, {"ok": True, "crashed": True}
 
-    async def restart(self, request: web.Request) -> web.Response:
+    async def do_restart(self) -> Tuple[int, dict]:
         if not self.transport.crashed:
-            return error_response(409, "node is not crashed")
+            return 409, {"ok": False, "error": "node is not crashed"}
         # Like a real restart: term, vote and log come back from disk; the state machine
         # starts empty and is rebuilt by re-applying entries as they become committed again
         raft, state = self.make_node()
@@ -78,31 +82,44 @@ class AdminAPI:
         self.transport.crashed = False
         await raft.start()
         log_event(self.logger, "admin_restart", term=raft.current_term, last_log_index=raft.last_log_index)
-        return web.json_response({"ok": True, "crashed": False, "term": raft.current_term})
+        return 200, {"ok": True, "crashed": False, "term": raft.current_term}
 
-    async def link(self, request: web.Request) -> web.Response:
-        body = await read_body(request)
-        peer = body.get("peer")
-        blocked = body.get("blocked")
+    def do_link(self, peer: object, blocked: object) -> Tuple[int, dict]:
         if peer not in self.transport.peers:
-            return error_response(400, f"unknown peer {peer}; expected one of {sorted(self.transport.peers)}")
+            return 400, {"ok": False, "error": f"unknown peer {peer}; expected one of {sorted(self.transport.peers)}"}
         if not isinstance(blocked, bool):
-            return error_response(400, "field 'blocked' must be true or false")
+            return 400, {"ok": False, "error": "field 'blocked' must be true or false"}
         if blocked:
             self.transport.blocked_peers.add(peer)
         else:
             self.transport.blocked_peers.discard(peer)
         log_event(self.logger, "admin_link", peer=peer, blocked=blocked)
-        return web.json_response({"ok": True, "blocked_peers": sorted(self.transport.blocked_peers)})
+        return 200, {"ok": True, "blocked_peers": sorted(self.transport.blocked_peers)}
+
+    def do_delay(self, ms: object) -> Tuple[int, dict]:
+        if not isinstance(ms, int) or isinstance(ms, bool) or ms < 0:
+            return 400, {"ok": False, "error": "field 'ms' must be a non-negative integer"}
+        self.transport.delay = ms / 1000
+        log_event(self.logger, "admin_delay", ms=ms)
+        return 200, {"ok": True, "delay_ms": ms}
+
+    async def crash(self, request: web.Request) -> web.Response:
+        status, payload = await self.do_crash()
+        return web.json_response(payload, status=status)
+
+    async def restart(self, request: web.Request) -> web.Response:
+        status, payload = await self.do_restart()
+        return web.json_response(payload, status=status)
+
+    async def link(self, request: web.Request) -> web.Response:
+        body = await read_body(request)
+        status, payload = self.do_link(body.get("peer"), body.get("blocked"))
+        return web.json_response(payload, status=status)
 
     async def delay(self, request: web.Request) -> web.Response:
         body = await read_body(request)
-        ms = body.get("ms")
-        if not isinstance(ms, int) or isinstance(ms, bool) or ms < 0:
-            return error_response(400, "field 'ms' must be a non-negative integer")
-        self.transport.delay = ms / 1000
-        log_event(self.logger, "admin_delay", ms=ms)
-        return web.json_response({"ok": True, "delay_ms": ms})
+        status, payload = self.do_delay(body.get("ms"))
+        return web.json_response(payload, status=status)
 
 
 async def read_body(request: web.Request) -> dict:

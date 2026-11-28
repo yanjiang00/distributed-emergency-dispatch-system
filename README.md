@@ -64,7 +64,36 @@ uv run pytest
 uv run python -m deds.node --id helsinki   # repeat with tampere and turku, one per terminal or VM
 ```
 
+Or launch a full local cluster in one command:
+
+```sh
+uv run python scripts/run_local_cluster.py
+```
+
 Each node writes JSON-lines events to `logs/<node>.jsonl` and persists its Raft state under `data/`.
+
+For full **3-server VM deployment instructions** (`svm-11`, `svm-11-2`, `svm-11-3`), architecture details, SSH tunneling, and the failure/failover matrix, see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+
+### Live Web Console & Cluster Gateway
+
+Every `deds.node` serves the React + TypeScript + Vite **DEDS Web Console** (`frontend/`, built to `frontend/dist/` and served at `/` and `/assets/*`) and exposes `/cluster/*` aggregation/proxy endpoints on its configured HTTP port.
+
+Build the frontend bundle once before launching the cluster (and for 3-VM deployments without Node.js on the VMs, build locally and copy `frontend/dist/` via `rsync`/`scp` — see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)):
+
+```sh
+cd frontend && npm ci && npm run build
+```
+
+- **Open in browser (production embedded serving)**: `http://127.0.0.1:8001/` (or `:8002/`, `:8003/`, or `http://svm-11.cs.helsinki.fi:8001/` on the VMs; append `?api=<url>` to override the target gateway).
+- **Optional Vite dev mode**: `cd frontend && npm run dev` starts the Vite dev server on port `3000` with `/cluster/*` (and `/status`, `/events`, `/dispatch`, `/release`, `/state`, `/admin`) proxied to `http://127.0.0.1:8001`.
+- **Cluster gateway endpoints** (always available, including during simulated crashes, via `ALWAYS_ON_PREFIXES` and a management session decoupled from Raft transport):
+  - `GET /cluster/status` — aggregated cluster snapshot (`nodes`, `quorum_available`, `leaders`, `leader_id`, `max_term`, merged bidirectional `links`).
+  - `GET /cluster/events?cursors=...` — chronologically merged event stream across reachable nodes.
+  - `GET /cluster/state` — leader-confirmed state read.
+  - `POST /cluster/dispatch` & `POST /cluster/release` — auto-routed to the leader (or a specified `target_node`), following `307` redirects server-side by default.
+  - `POST /cluster/admin/{node_id}/{action}` (`crash`, `restart`, `link`, `delay`), plus cluster-wide `POST /cluster/admin/delay`, `/cluster/admin/heal`, and `/cluster/admin/reset`.
+
+See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for the complete architecture, 3-VM `frontend/dist/` transfer workflow, SSH tunnel setup, and troubleshooting guide.
 
 ### Client API (M6)
 
