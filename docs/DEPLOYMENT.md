@@ -12,7 +12,7 @@ Every `deds.node` process runs an `aiohttp` HTTP server that bundles three respo
 
 1. **Raft Consensus & Client API** (`deds/raft.py`, `deds/messaging.py`, `deds/api.py`) — peer RPC (`POST /message`) and client commands (`POST /dispatch`, `POST /release`, `GET /state`).
 2. **Per-Node Observability & Fault Injection** (`deds/status.py`, `deds/admin.py`) — `GET /status`, `GET /events`, and `POST /admin/{crash,restart,link,delay,reset_state}`.
-3. **Embedded Web Console & Cluster Gateway** (`frontend/` built to `frontend/dist/`, `deds/cluster.py`) — serves the React + TypeScript + Vite single-page UI (`GET /`, `GET /assets/*`, plus legacy `GET /static/{path}`) and exposes `/cluster/*` aggregation/proxy endpoints on **every node**.
+3. **Embedded Web Console & Cluster Gateway** (`frontend/` built to `frontend/dist/`, `deds/cluster.py`) — serves the React + TypeScript + Vite single-page UI (`GET /`, `GET /assets/*`) and exposes `/cluster/*` aggregation/proxy endpoints on **every node**.
 
 Because every node embeds both the built static UI and the `/cluster/*` gateway, there is **no separate web server, reverse proxy, or single-point-of-failure coordinator process**. You can open the console on any node (`:8001`, `:8002`, or `:8003`) locally or on the 3 VMs.
 
@@ -50,7 +50,7 @@ flowchart LR
 
 | Endpoint | Behavior |
 |---|---|
-| `GET /`, `GET /assets/{path}` & `GET /static/{path}` | Serves the built React + TypeScript + Vite Web Console (`frontend/dist/index.html` and bundled `/assets/*`, keeping `/static/{path}` for backward compatibility). Always available even during simulated crashes; returns `503` with build instructions if `frontend/dist/index.html` is missing. |
+| `GET /` & `GET /assets/{path}` | Serves the built React + TypeScript + Vite Web Console (`frontend/dist/index.html` and bundled `/assets/*`). Always available even during simulated crashes; returns `503` with build instructions if `frontend/dist/index.html` is missing. |
 | `GET /cluster/status` | Reads local state in-memory and concurrently fans out `GET /status` to all configured peers (`0.8s` timeout). Returns `{ observed_by, cluster_size, quorum_size, heartbeat_ms, reachable_count, active_count, quorum_available, leaders, leader_id, max_term, nodes, links }` with deterministically ordered nodes and symmetrically merged bidirectional `links`. |
 | `GET /cluster/events?cursors=...` | Fans out `GET /events?since=N` to all reachable peers and merges events chronologically by `(ts, node, seq)`. |
 | `GET /cluster/state` | Proxies `GET /state` to the current leader (following `307` redirects) and returns `handled_by`. |
@@ -67,7 +67,7 @@ Raft peer communication (`deds/messaging.py`) is intentionally subject to fault 
 - `POST /admin/link` cuts `POST /message` traffic in both directions (`503`).
 - `POST /admin/crash` causes `POST /message` and client endpoints (`/dispatch`, `/release`, `/state`) to return `503`.
 
-To keep observability intact during experiments, `deds/cluster.py` uses a **separate management `aiohttp.ClientSession`** (`0.8s` peer read timeout, `5.0s` write/admin timeout), while `deds/admin.py` exempts `/` and `ALWAYS_ON_PREFIXES` (`("/status", "/events", "/admin/", "/cluster/", "/static/", "/assets/")`) from crash rejection (`503`). As a result:
+To keep observability intact during experiments, `deds/cluster.py` uses a **separate management `aiohttp.ClientSession`** (`0.8s` peer read timeout, `5.0s` write/admin timeout), while `deds/admin.py` exempts `/` and `ALWAYS_ON_PREFIXES` (`("/status", "/events", "/admin/", "/cluster/", "/assets/")`) from crash rejection (`503`). As a result:
 1. Simulated crashes, link partitions, and `500 ms` Raft delays **never** block or blind the Web Console — even a simulated-crashed node can still serve `GET /` and `GET /assets/*` on page reload.
 2. Dead VMs (`kill -9` or host down) fail fast (`reachable: false`) within `~0.8s` instead of stalling the UI polling loop.
 3. A single SSH tunnel to one VM can observe and control all three VMs without requiring direct browser access to the other two hosts.

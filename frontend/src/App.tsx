@@ -318,21 +318,6 @@ function AmbulanceSideIcon({ className = 'w-5 h-5' }: { className?: string }) {
   );
 }
 
-function AmbulanceFrontIcon({ className = 'w-6 h-6' }: { className?: string }) {
-  return (
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}>
-      <rect x="4" y="3" width="16" height="15" rx="2.5" />
-      <path d="M4 11h16" />
-      <path d="M8 15h.01" />
-      <path d="M16 15h.01" />
-      <path d="M6 18v2" />
-      <path d="M18 18v2" />
-      <path d="M2 7v3" />
-      <path d="M22 7v3" />
-    </svg>
-  );
-}
-
 function QueueClusterIcon({ className = 'w-5 h-5' }: { className?: string }) {
   return (
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className={className}>

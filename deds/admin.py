@@ -26,7 +26,7 @@ from deds.raft import RaftNode
 from deds.state import StateMachine
 
 # Paths that keep working while the node is crashed, so we can still watch, serve UI, and restart it
-ALWAYS_ON_PREFIXES = ("/status", "/events", "/admin/", "/cluster/", "/static/", "/assets/")
+ALWAYS_ON_PREFIXES = ("/status", "/events", "/admin/", "/cluster/", "/assets/")
 
 
 def is_always_on_path(path: str) -> bool:

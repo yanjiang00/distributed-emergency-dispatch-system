@@ -52,7 +52,6 @@ async def cluster(tmp_path):
     assets_dir = ui_dir / "assets"
     assets_dir.mkdir(parents=True)
     (ui_dir / "index.html").write_text("<html><body>DEDS Test Console</body></html>", encoding="utf-8")
-    (ui_dir / "app.js").write_text("console.log('deds');", encoding="utf-8")
     (assets_dir / "index-abc123.js").write_text("console.log('bundle');", encoding="utf-8")
     (assets_dir / "index-abc123.css").write_text("body { color: #fff; }", encoding="utf-8")
 
@@ -128,18 +127,10 @@ async def test_static_ui_serving_and_traversal_protection(cluster):
         assert "body { color: #fff; }" in await resp.text()
     async with session.get(f"{urls[leader]}/assets/missing.js") as resp:
         assert resp.status == 404
-    # Backward-compatible /static route
-    async with session.get(f"{urls[leader]}/static/app.js") as resp:
-        assert resp.status == 200
-        assert "console.log('deds')" in await resp.text()
-    async with session.get(f"{urls[leader]}/static/missing.js") as resp:
-        assert resp.status == 404
     # Traversal outside ui_dir / assets must be rejected
     async with session.get(f"{urls[leader]}/assets/..%2F..%2Fetc%2Fpasswd") as resp:
         assert resp.status in (403, 404)
     async with session.get(f"{urls[leader]}/assets/..%2Findex.html") as resp:
-        assert resp.status in (403, 404)
-    async with session.get(f"{urls[leader]}/static/..%2F..%2Fetc%2Fpasswd") as resp:
         assert resp.status in (403, 404)
 
     # Missing index.html returns helpful 503 build instructions

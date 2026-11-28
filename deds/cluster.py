@@ -3,7 +3,6 @@
 Every node exposes:
   GET  /                              console UI (frontend/dist/index.html)
   GET  /assets/{path}                 Vite bundle and public assets (frontend/dist/assets/{path})
-  GET  /static/{path}                 legacy static assets (ui_dir/{path})
   GET  /cluster/status                aggregated cluster status across all configured nodes
   GET  /cluster/events                chronologically merged events with per-node cursors
   GET  /cluster/state                 leader-confirmed state proxy (auto-follows 307)
@@ -108,7 +107,6 @@ class ClusterAPI:
 
         app.router.add_get("/", self.serve_index)
         app.router.add_get("/assets/{path:.*}", self.serve_asset)
-        app.router.add_get("/static/{path:.*}", self.serve_static)
 
         app.router.add_get("/cluster/status", self.get_cluster_status)
         app.router.add_get("/cluster/events", self.get_cluster_events)
@@ -165,9 +163,6 @@ class ClusterAPI:
 
     async def serve_asset(self, request: web.Request) -> web.StreamResponse:
         return self._serve_file_from(self.ui_dir / "assets", request.match_info.get("path", ""))
-
-    async def serve_static(self, request: web.Request) -> web.StreamResponse:
-        return self._serve_file_from(self.ui_dir, request.match_info.get("path", ""))
 
     # ---------------------------------------------------------------- Internal helpers
 
