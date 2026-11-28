@@ -1,0 +1,71 @@
+# Demo scenarios A-E on the three course VMs, 3 nodes (config.vm.json), 27 November 2026.
+# Command: .venv/bin/python scripts/demo_scenarios.py all --config config.vm.json | tee ~/vm-demo-run1.txt
+# The tee file could not be found on the VMs afterwards; this is the same output, copied
+# unchanged from the terminal. The scenario texts ("the other two", "both followers") are as
+# printed by the script version of that day.
+A. Race: two dispatchers want the same ambulance at the same moment.
+   Exactly one succeeds, and every node shows the same result.
+    released 0 busy unit(s)
+    setup: high-priority call in TAM: ACCEPTED -> TAM-AMB-3 (eta 5.0 min)
+    setup: high-priority call in TUR: ACCEPTED -> TUR-AMB-3 (eta 5.0 min)
+    tampere is a follower -> redirected to http://svm-11.cs.helsinki.fi:8001/dispatch
+    dispatcher at tampere: 409 no available unit matching priority=high capability=ALS for zone HEL
+    dispatcher at helsinki: ACCEPTED -> HEL-AMB-3 (eta 5.0 min)
+    exactly one succeeded: True  (unit HEL-AMB-3)
+    all nodes show the same fleet table: True
+    node      role        term  leader     commit applied  busy units notes
+    helsinki  LEADER         6  helsinki        6       6  3
+    tampere   FOLLOWER       6  helsinki        6       6  3
+    turku     FOLLOWER       6  helsinki        6       6  3
+
+--- press Enter for the next scenario ---
+
+
+B. Leader crash: the leader stops, the other two elect a new leader with a higher term.
+    node      role        term  leader     commit applied  busy units notes
+    helsinki  LEADER         6  helsinki        6       6  3
+    tampere   FOLLOWER       6  helsinki        6       6  3
+    turku     FOLLOWER       6  helsinki        6       6  3
+    admin crash on helsinki: 200 {'ok': True, 'crashed': True}
+    new leader turku, term 7 (was helsinki in term 6)
+    dispatch after failover: ACCEPTED -> TAM-AMB-1 (eta 5.0 min)
+    node      role        term  leader     commit applied  busy units notes
+    helsinki  LEADER         6  helsinki        6       6  3          CRASHED
+    tampere   FOLLOWER       7  turku           7       7  3
+    turku     LEADER         7  turku           8       8  4
+
+--- press Enter for the next scenario ---
+C. Restart: the crashed node reloads term, vote and log from disk and catches up.
+    admin restart on helsinki: 200 {'ok': True, 'crashed': False, 'term': 6}
+    leader commit index 8; restarted node(s) caught up
+    node      role        term  leader     commit applied  busy units notes
+    helsinki  FOLLOWER       7  turku           8       8  4
+    tampere   FOLLOWER       7  turku           8       8  4
+    turku     LEADER         7  turku           8       8  4
+
+--- press Enter for the next scenario ---
+
+D. Partition: the leader is cut off from both followers.
+   The majority side elects a new leader; the isolated old leader cannot commit.
+    admin link on turku: 200 {'ok': True, 'blocked_peers': ['helsinki']}
+    admin link on turku: 200 {'ok': True, 'blocked_peers': ['helsinki', 'tampere']}
+    majority side elected tampere
+    dispatch on the majority side: ACCEPTED -> TUR-AMB-1 (eta 5.0 min)
+    dispatch on the isolated old leader turku (waits for a majority that never answers)...
+    dispatch on the minority side: 504 not committed in time; outcome unknown, retry with the same request_id
+    node      role        term  leader     commit applied  busy units notes
+    helsinki  FOLLOWER       8  tampere        10      10  5
+    tampere   LEADER         8  tampere        10      10  5
+    turku     LEADER         7  turku           8       8  4          blocked: helsinki,tampere
+
+--- press Enter for the next scenario ---
+
+E. Heal: links are restored, the old leader sees the higher term and steps down,
+   its uncommitted entry is overwritten, and all logs converge.
+    admin link on turku: 200 {'ok': True, 'blocked_peers': ['tampere']}
+    admin link on turku: 200 {'ok': True, 'blocked_peers': []}
+    single leader tampere; uncommitted minority incidents in the state: none
+    node      role        term  leader     commit applied  busy units notes
+    helsinki  FOLLOWER       8  tampere        10      10  5
+    tampere   LEADER         8  tampere        10      10  5
+    turku     FOLLOWER       8  tampere        10      10  5

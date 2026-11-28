@@ -187,6 +187,10 @@ def one_failover(trial):
     else:
         sys.exit("no commit within 30 s after the leader crash")
     first_commit_s = time.monotonic() - start
+    if new_leader_s is None:
+        # The new leader was elected between our last status check and the request that
+        # succeeded, so we only know it appeared no later than the first commit
+        new_leader_s = first_commit_s
 
     post_follow(demo.NODES[others[0]] + "/release", {"request_id": demo.new_id("fo-rel"), "unit_id": reply["unit_id"]})
     demo.admin(old, "restart")
